@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.24;
 
+import {IAccessControl} from "@openzeppelin/contracts/access/IAccessControl.sol";
+import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
+import {IERC20Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.sol";
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
-import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
 import {CorporateBond} from "../src/CorporateBond.sol";
 import {BondFactory} from "../src/BondFactory.sol";
@@ -134,7 +136,7 @@ contract AuditH1Test is Test {
         uint256 alicePendingBefore = bond.pendingCoupons(alice);
         assertGt(alicePendingBefore, 0, "first coupon should accrue to alice");
 
-        vm.warp(bond.terms().maturityDate + 1 days);
+        vm.warp(bond.getTerms().maturityDate + 1 days);
         vm.prank(admin);
         bond.signalMaturity();
 
@@ -155,7 +157,7 @@ contract AuditH1Test is Test {
         CorporateBond bond = _newBond(CorporateBond.PaymentMode.COUPON);
         _activate(bond);
 
-        vm.warp(bond.terms().maturityDate + 1 days);
+        vm.warp(bond.getTerms().maturityDate + 1 days);
         vm.prank(admin);
         bond.signalMaturity();
 
@@ -209,46 +211,57 @@ contract AuditH1Test is Test {
         CorporateBond bond = _newBond(CorporateBond.PaymentMode.COUPON);
         _activate(bond);
 
-        vm.warp(bond.terms().maturityDate + 1 days);
+        vm.warp(bond.getTerms().maturityDate + 1 days);
         vm.prank(admin);
         bond.signalMaturity();
 
         vm.expectRevert("Bond: grace period not expired");
         vm.prank(admin);
-        bond.proposeEmergencyRedemptionRate(0.5e18);
+        bond.proposeEmergencyRedemptionRate(FACE_VALUE * 1e18 / 2);
     }
 
     function test_S03_EmergencyRateTimelockEnforced() public {
         CorporateBond bond = _newBond(CorporateBond.PaymentMode.COUPON);
         _activate(bond);
 
-        vm.warp(bond.terms().maturityDate + 31 days);
+        vm.warp(bond.getTerms().maturityDate + 31 days);
         vm.prank(admin);
         bond.signalMaturity();
 
         vm.prank(admin);
-        bond.proposeEmergencyRedemptionRate(0.5e18);
+        bond.proposeEmergencyRedemptionRate(FACE_VALUE * 1e18 / 2);
 
         vm.expectRevert("Bond: timelocked");
         vm.prank(admin);
         bond.executeEmergencyRedemptionRate();
 
         vm.warp(block.timestamp + 7 days + 1);
-        vm.prank(admin);
+        vm.startPrank(admin);
+        uint256 deposit = 50_000 * FACE_VALUE / 2;
+        vm.expectRevert(abi.encodeWithSelector(
+            IERC20Errors.ERC20InsufficientAllowance.selector, address(bond), 0, deposit
+        ));
         bond.executeEmergencyRedemptionRate();
-        assertEq(bond.redemptionRate(), 0.5e18);
+        usdc.approve(address(bond), deposit);
+        bond.executeEmergencyRedemptionRate();
+        vm.stopPrank();
+        assertEq(bond.redemptionRate(), FACE_VALUE * 1e18 / 2);
+        assertEq(usdc.balanceOf(address(bond)), deposit);
+        vm.prank(alice);
+        bond.redeemBonds(50_000);
+        assertEq(usdc.balanceOf(alice), deposit);
     }
 
     function test_S03_EmergencyRateCancellable() public {
         CorporateBond bond = _newBond(CorporateBond.PaymentMode.COUPON);
         _activate(bond);
 
-        vm.warp(bond.terms().maturityDate + 31 days);
+        vm.warp(bond.getTerms().maturityDate + 31 days);
         vm.prank(admin);
         bond.signalMaturity();
 
         vm.prank(admin);
-        bond.proposeEmergencyRedemptionRate(0.5e18);
+        bond.proposeEmergencyRedemptionRate(FACE_VALUE * 1e18 / 2);
 
         vm.prank(admin);
         bond.cancelEmergencyRedemptionRate();
@@ -271,9 +284,12 @@ contract AuditH1Test is Test {
 
     function test_S05_BindTokenRevertsForArbitraryCaller() public {
         address attacker = makeAddr("attacker");
-        vm.expectRevert();
+        address fakeToken = makeAddr("fakeToken");
+        vm.expectRevert(abi.encodeWithSelector(
+            IAccessControl.AccessControlUnauthorizedAccount.selector, attacker, compliance.COMPLIANCE_ADMIN_ROLE()
+        ));
         vm.prank(attacker);
-        compliance.bindToken(makeAddr("fakeToken"));
+        compliance.bindToken(fakeToken);
     }
 
     function test_S05_FactoryCanBindNewBond() public {
@@ -285,9 +301,10 @@ contract AuditH1Test is Test {
 
     function test_S06_RegisterIdentityRejectsBadIdentity() public {
         BadIdentity bad = new BadIdentity();
+        address user = makeAddr("user");
         vm.prank(admin);
-        vm.expectRevert();
-        compliance.registerIdentity(makeAddr("user"), IIdentity(address(bad)), 250);
+        vm.expectRevert("Compliance: invalid identity contract");
+        compliance.registerIdentity(user, IIdentity(address(bad)), 250);
     }
 
     function test_S06_RegisterIdentityAcceptsValidStub() public {
@@ -304,5 +321,73 @@ contract AuditH1Test is Test {
         vm.prank(admin);
         compliance.whitelist(user);
         assertTrue(compliance.isVerified(user));
+    }
+
+    function test_ConfigurationRespectsProxyRolesAndInitialization() public {
+        CorporateBond bond = _newBond(CorporateBond.PaymentMode.COUPON);
+        CorporateBond.BondTerms memory t = bond.getTerms();
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        bond.initialize("Other", "OTH", t, 0, 0, address(compliance), address(feeCollector), alice);
+        vm.expectRevert(Initializable.InvalidInitialization.selector);
+        impl.initialize("Other", "OTH", t, 0, 0, address(compliance), address(feeCollector), alice);
+        vm.expectRevert(abi.encodeWithSelector(IAccessControl.AccessControlUnauthorizedAccount.selector, alice, bytes32(0)));
+        vm.prank(alice);
+        bond.setName("Other");
+        vm.startPrank(admin);
+        bond.setName("Bondary");
+        bond.setSymbol("BND");
+        bond.setOnchainID(bob);
+        vm.stopPrank();
+        assertEq(bond.name(), "Bondary");
+        assertEq(bond.symbol(), "BND");
+        assertEq(bond.onchainID(), bob);
+        assertEq(bond.getTerms().issuer, issuer);
+    }
+
+    function test_ComplianceMigrationRequiresPreBindingAndRetiresOldBinding() public {
+        CorporateBond bond = _newBond(CorporateBond.PaymentMode.COUPON);
+        ComplianceManager replacement = new ComplianceManager(admin);
+        vm.prank(alice);
+        vm.expectRevert(abi.encodeWithSelector(
+            IAccessControl.AccessControlUnauthorizedAccount.selector, alice, keccak256("COMPLIANCE_ADMIN_ROLE")
+        ));
+        compliance.unbindToken(address(bond));
+        vm.startPrank(admin);
+        vm.expectRevert("Bond: not bound on new compliance");
+        bond.setCompliance(address(replacement));
+        assertTrue(compliance.isTokenBound(address(bond)));
+        replacement.bindToken(address(bond));
+        bond.setCompliance(address(replacement));
+        bond.setIdentityRegistry(address(replacement));
+        vm.stopPrank();
+        assertFalse(compliance.isTokenBound(address(bond)));
+        assertEq(address(bond.compliance()), address(replacement));
+        assertEq(address(bond.identityRegistry()), address(replacement));
+    }
+
+    function test_TimelockedUpgradeRetainsBalancesAndConfiguration() public {
+        CorporateBond bond = _newBond(CorporateBond.PaymentMode.COUPON);
+        _activate(bond);
+        CorporateBond next = new CorporateBond();
+        vm.startPrank(admin);
+        bond.proposeUpgrade(address(next));
+        vm.expectRevert("Bond: upgrade timelocked");
+        bond.upgradeToAndCall(address(next), "");
+        vm.warp(bond.pendingUpgradeTimestamp());
+        bond.upgradeToAndCall(address(next), "");
+        assertEq(bond.balanceOf(alice), 50_000);
+        assertEq(bond.pendingUpgradeImpl(), address(0));
+        bond.setName("Bondary v2");
+        assertEq(bond.name(), "Bondary v2");
+        vm.stopPrank();
+    }
+
+    function test_FactoryPaginationHandlesMaximumLimit() public {
+        _newBond(CorporateBond.PaymentMode.COUPON);
+        CorporateBond second = _newBond(CorporateBond.PaymentMode.BULLET);
+        (address[] memory page, uint256 total) = factory.allBondsPaged(1, type(uint256).max);
+        assertEq(page.length, 1);
+        assertEq(page[0], address(second));
+        assertEq(total, 2);
     }
 }

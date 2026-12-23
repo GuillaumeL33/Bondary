@@ -1,16 +1,15 @@
 # Bondary — Tokenized Corporate Bonds (ERC-3643)
 
-Bondary is the smart-contract layer of Brivo, the European tokenized debt
-infrastructure. It implements native bond issuance, peer-to-peer secondary
+Bondary provides tokenized corporate bond issuance, peer-to-peer secondary
 trading, on-chain coupons and redemptions on EVM chains.
 
-> **Status — H1 security audit (May 2026).** All P0 security fixes from the
-> first audit pass are landed (S-01 to S-06). Sepolia deployment is wired.
-> See `SECURITY.md` for the full audit log.
+The May 2026 review in `SECURITY.md` was internal. The changes to coupon
+accounting, deployment and configuration need independent review before
+use with real funds.
 
 ## Stack
 
-- **Solidity** 0.8.24, optimizer 200 runs, via_ir
+- **Solidity** 0.8.24, optimizer 1 run, via_ir (deployment size)
 - **Foundry** for build / test / script
 - **OpenZeppelin** v5 (ERC20, AccessControl, Pausable, ReentrancyGuard, UUPS)
 - **ERC-3643** (T-REX) for permissioned security-token transfers
@@ -20,6 +19,7 @@ trading, on-chain coupons and redemptions on EVM chains.
 ```
 src/
 ├── CorporateBond.sol          ← bond logic (UUPS upgradeable, 7d timelock)
+├── BondaryDeployment.sol     ← atomic role setup for a separate admin Safe
 ├── BondFactory.sol            ← deploys ERC1967 proxies, registers bonds
 ├── BondaryMarketplace.sol     ← peer-to-peer order book
 ├── ComplianceManager.sol      ← KYC/AML registry (ERC-3643)
@@ -34,6 +34,7 @@ script/
 └── DeploySepolia.s.sol        ← Sepolia testnet deploy (incl. mocks)
 
 test/
+├── Deployment.t.sol           ← code size and role handover
 ├── CorporateBond.t.sol        ← lifecycle tests
 ├── Marketplace.t.sol          ← marketplace order flows
 ├── LorealSimulation.t.sol     ← end-to-end issuer simulation
@@ -43,9 +44,15 @@ test/
 ## Build & test
 
 ```bash
-forge build
-forge test -vvv
+git submodule update --init --depth 1
+forge build --sizes --skip test --skip script
+forge test --summary
 ```
+
+Foundry uses Solidity 0.8.24. If the compiler is already installed locally,
+pass `--use /path/to/solc-0.8.24` to both commands. The suite also checks
+the implementation and configuration runtime sizes against EIP-170 and
+deployment initcode sizes against EIP-3860.
 
 Coverage:
 
@@ -60,6 +67,12 @@ forge snapshot
 ```
 
 ## Deployment
+
+The scripts broadcast a standalone implementation and then a
+`BondaryDeployment` constructor transaction. The constructor creates the
+registry, fee collector, factory and marketplace, grants operational roles
+and renounces its own roles. The signing wallet can differ from the Safe.
+Only the Sepolia script whitelists the admin for demonstration purposes.
 
 ### Sepolia testnet (recommended for dapp integration)
 
@@ -125,6 +138,25 @@ Whoever holds the admin keys must, after deploy:
 3. Connect the KYC provider (Sumsub / Onfido / Persona) to the operator wallet.
 4. For each new bond: call `factory.createBond(name, symbol, terms, …)`.
 
+## Settlement rules
+
+- A subscription above remaining capacity reverts. The UI can request the
+  remaining units explicitly. Agent mints also consume capacity, including
+  before activation. Unclaimed allocations remain reserved.
+- Coupon periods start at the contractual subscription end. For COUPON
+  bonds, approve the remaining principal plus `expectedFinalCouponAmount()`
+  at maturity. A late allocation receives its historical share. Transfers
+  preserve accrued coupons for the previous holder, even after maturity.
+- An order must be created before maturity. Existing orders can settle
+  afterwards without the early-exit fee. At settlement the seller must
+  still be verified by the marketplace and the bond's current identity
+  registry, and their wallet must be unfrozen. Coupons earned in escrow
+  follow the seller, or the verified recovery recipient for a revoked seller.
+- Emergency rates use payment-token base units per bond multiplied by
+  `1e18`. Before execution, the executing admin must approve the proxy for
+  `couponEligibleSupply * rate / 1e18` payment units. The proxy collects
+  these funds separately from coupon and buyback balances.
+
 ## Security model
 
 See `SECURITY.md` for the full threat model and audit log.
@@ -139,7 +171,7 @@ Key invariants:
 - Emergency redemption rate requires a 30-day grace period after maturity
   *and* a 7-day timelock between proposal and execution.
 - Agent minting in `ACTIVE` state is capped at 1% of `totalIssuance` per
-  rolling 24-hour window.
+  fixed 24-hour window, subject to the remaining issuance limit.
 
 ## License
 

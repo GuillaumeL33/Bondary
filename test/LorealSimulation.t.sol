@@ -11,7 +11,7 @@ import {IIdentity} from "../src/interfaces/IERC3643.sol";
 import {ERC20Mock} from "@openzeppelin/contracts/mocks/token/ERC20Mock.sol";
 
 // Minimal ONCHAINID for ERC-3643 identity registration.
-// keyHasPurpose is required only by recoveryAddress (not used in this sim).
+// Registration requires a management key for each investor wallet.
 contract OnchainID is IIdentity {
     mapping(bytes32 => mapping(uint256 => bool)) private _keys;
 
@@ -100,6 +100,7 @@ contract LorealSimulationTest is Test {
 
         // factory needs DEFAULT_ADMIN_ROLE on feeCollector to grant AUTHORIZED_SOURCE_ROLE to new bonds
         vm.startPrank(admin);
+        compliance.grantRole(compliance.COMPLIANCE_ADMIN_ROLE(), address(factory));
         feeCollector.grantRole(feeCollector.DEFAULT_ADMIN_ROLE(),        address(factory));
         feeCollector.grantRole(feeCollector.AUTHORIZED_SOURCE_ROLE(),    address(marketplace));
         vm.stopPrank();
@@ -110,6 +111,11 @@ contract LorealSimulationTest is Test {
         OnchainID idB      = new OnchainID();
         OnchainID idC      = new OnchainID();
         OnchainID idD      = new OnchainID();
+        idLoreal.addKey(loreal, 1);
+        idA.addKey(fondA, 1);
+        idB.addKey(fondB, 1);
+        idC.addKey(fondC, 1);
+        idD.addKey(fondD, 1);
 
         vm.startPrank(admin);
         compliance.registerIdentity(loreal, IIdentity(address(idLoreal)), 33);   // France
@@ -141,11 +147,6 @@ contract LorealSimulationTest is Test {
         bond = CorporateBond(
             factory.createBond("L'Oreal SA 4pct 3Y", "LOR4Y3", t, SETUP_BPS, COUP_BPS, admin)
         );
-
-        // Bond contract itself must be KYC-verified (mint bypasses address(0) check,
-        // but compliance.canTransfer checks the recipient on mint paths)
-        vm.prank(admin);
-        compliance.whitelist(address(bond));
 
         // Fund wallets
         eurc.mint(fondA,  400 * FACE);
@@ -256,7 +257,8 @@ contract LorealSimulationTest is Test {
         console2.log("Fond C: 0 tokens held -> 0 pending (will get retroactive credit)");
 
         // Sanity: A+B should total 750/1000 of netCoupon
-        assertEq(pendingA + pendingB, netCoupon * 750 / 1_000);
+        assertEq(pendingA, netCoupon * 400 / 1_000);
+        assertEq(pendingB, netCoupon * 350 / 1_000);
 
         // ─── 5. FOND C LATE CLAIM → RETROACTIVE Q1 COUPON ───────────────────
         console2.log("\n--- 5. Fond C late claim (after Q1) ---");
@@ -344,10 +346,14 @@ contract LorealSimulationTest is Test {
         uint256 principal = bond.couponEligibleSupply() * FACE; // 1 000 × 1 000e6
         assertEq(principal, 1_000_000e6);
 
+        uint256 stub = principal * RATE_BPS * 15 days / (10_000 * 365 days);
+        assertEq(bond.expectedFinalCouponAmount(), stub);
         vm.startPrank(loreal);
-        eurc.approve(address(bond), principal);
+        eurc.approve(address(bond), principal + stub);
         bond.repayPrincipal();
         vm.stopPrank();
+        assertEq(bond.couponsPaid(), 13);
+        assertTrue(bond.finalCouponPaid());
 
         console2.log("Bond state: MATURED");
         console2.log("L'Oreal repays principal:    ", principal / 1e6, "EUR (1 000 bonds x 1 000 EUR)");
@@ -397,6 +403,7 @@ contract LorealSimulationTest is Test {
         console2.log("\n--- 10. Platform revenue summary ---");
 
         uint256 fcFinal = eurc.balanceOf(address(feeCollector));
+        assertEq(fcFinal, setupFee + 12 * platFee1 + trFee + penFee + stub * COUP_BPS / 10_000);
         console2.log("FeeCollector balance (setup+coupons+marketplace):", fcFinal / 1e6, "EUR");
 
         console2.log("\n================================================================");

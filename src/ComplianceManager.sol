@@ -167,7 +167,10 @@ contract ComplianceManager is AccessControl, IIdentityRegistry, ICompliance {
         }
     }
 
-    function unbindToken(address token) external onlyRole(COMPLIANCE_ADMIN_ROLE) {
+    /// @dev A bound token may retire its own registration when switching
+    /// managers. Binding and removing other tokens remain admin-only.
+    function unbindToken(address token) external {
+        if (msg.sender != token) _checkRole(COMPLIANCE_ADMIN_ROLE);
         require(_boundTokens[token], "Compliance: token not bound");
         _boundTokens[token] = false;
         emit TokenUnbound(token);

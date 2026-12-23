@@ -77,6 +77,7 @@ contract MarketplaceTest is Test {
         compliance.whitelist(bob);
         compliance.whitelist(charlie);
         compliance.whitelist(issuer);
+        compliance.grantRole(compliance.COMPLIANCE_ADMIN_ROLE(), address(factory));
         // Grant factory DEFAULT_ADMIN_ROLE on feeCollector so it can auto-grant
         // AUTHORIZED_SOURCE_ROLE to each bond it creates
         feeCollector.grantRole(feeCollector.DEFAULT_ADMIN_ROLE(), address(factory));
@@ -213,6 +214,7 @@ contract MarketplaceTest is Test {
         // Alice receives net amount
         // (note: alice had her balance from the subscription. setUp() minted exact amounts)
         // Alice net receive = totalCost - tradingFee - penaltyFee
+        assertEq(usdc.balanceOf(alice), totalCost - totalFees);
         // Check order is inactive
         assertFalse(marketplace.getOrder(orderId).active);
         // FeeCollector received fees
@@ -225,10 +227,6 @@ contract MarketplaceTest is Test {
     }
 
     function test_FillOrder_NoEarlyExitPenalty_AtMaturity() public {
-        // Warp past maturity and signal it
-        vm.warp(maturityDate + 1);
-        bond.signalMaturity();
-
         uint256 pricePerBond = 1_000e6;
         uint256 bondAmount   = 50;
 
@@ -239,7 +237,9 @@ contract MarketplaceTest is Test {
 
         uint256 totalCost  = bondAmount * pricePerBond;
         uint256 tradingFee = totalCost * TRADING_FEE_BPS / 10_000;
-        // No penalty because state is MATURED
+        // A pre-existing order can settle at maturity, without a penalty.
+        vm.warp(maturityDate + 1);
+        bond.signalMaturity();
 
         usdc.mint(charlie, totalCost);
         vm.startPrank(charlie);
@@ -284,6 +284,52 @@ contract MarketplaceTest is Test {
         vm.expectRevert("Marketplace: seller not compliant");
         marketplace.fillOrder(orderId);
         vm.stopPrank();
+    }
+
+    function test_FillOrder_RespectsSellerFreezeAfterListing() public {
+        uint256 id = _list(alice, 50);
+        uint256 cost = 50 * FACE_VALUE;
+        usdc.mint(charlie, cost);
+        vm.prank(charlie);
+        usdc.approve(address(marketplace), cost);
+        vm.prank(admin);
+        bond.setAddressFrozen(alice, true);
+
+        vm.expectRevert("Marketplace: seller frozen");
+        vm.prank(charlie);
+        marketplace.fillOrder(id);
+        assertTrue(marketplace.getOrder(id).active);
+        assertEq(usdc.balanceOf(charlie), cost);
+        assertEq(bond.balanceOf(address(marketplace)), 50);
+
+        vm.prank(admin);
+        bond.setAddressFrozen(alice, false);
+        vm.prank(charlie);
+        marketplace.fillOrder(id);
+        assertEq(bond.balanceOf(charlie), 50);
+        assertEq(usdc.balanceOf(charlie), 0);
+    }
+
+    function test_FillOrder_RechecksSellerAfterRegistryChange() public {
+        uint256 id = _list(alice, 50);
+        ComplianceManager registry = new ComplianceManager(admin);
+        vm.startPrank(admin);
+        registry.whitelist(address(marketplace));
+        registry.whitelist(charlie);
+        bond.setIdentityRegistry(address(registry));
+        vm.stopPrank();
+
+        assertTrue(compliance.isVerified(alice));
+        assertFalse(registry.isVerified(alice));
+        uint256 cost = 50 * FACE_VALUE;
+        usdc.mint(charlie, cost);
+        vm.startPrank(charlie);
+        usdc.approve(address(marketplace), cost);
+        vm.expectRevert("Marketplace: seller not compliant");
+        marketplace.fillOrder(id);
+        vm.stopPrank();
+        assertTrue(marketplace.getOrder(id).active);
+        assertEq(usdc.balanceOf(charlie), cost);
     }
 
     function test_FillOrder_RevertIfSelfTrade() public {
@@ -463,5 +509,72 @@ contract MarketplaceTest is Test {
         assertEq(id0, 0);
         assertEq(id1, 1);
         assertEq(marketplace.nextOrderId(), 2);
+    }
+
+    function _list(address seller, uint256 amount) internal returns (uint256 id) {
+        vm.startPrank(seller);
+        bond.approve(address(marketplace), amount);
+        id = marketplace.createSellOrder(address(bond), amount, FACE_VALUE);
+        vm.stopPrank();
+    }
+
+    function _coupon() internal {
+        vm.warp(bond.nextCouponDate());
+        vm.startPrank(issuer);
+        usdc.approve(address(bond), bond.expectedCouponAmount());
+        bond.payCoupon();
+        vm.stopPrank();
+    }
+
+    function test_ConcurrentEscrowsPayOnlyTheirOwnCouponsOnFillAndCancel() public {
+        uint256 aliceId = _list(alice, 100);
+        _coupon();
+        uint256 checkpoint = bond.totalCouponPerToken();
+        uint256 bobId = _list(bob, 70);
+        _coupon();
+        uint256 index = bond.totalCouponPerToken();
+        uint256 cost = 100 * FACE_VALUE;
+        usdc.mint(charlie, cost);
+        vm.startPrank(charlie);
+        usdc.approve(address(marketplace), cost);
+        marketplace.fillOrder(aliceId);
+        vm.stopPrank();
+        uint256 net = cost - cost * (TRADING_FEE_BPS + PENALTY_BPS) / 10_000;
+        assertEq(usdc.balanceOf(alice), net + 100 * index / 1e18);
+        assertEq(bond.pendingCoupons(charlie), 0);
+        assertEq(usdc.balanceOf(bob), 0);
+        vm.prank(bob);
+        marketplace.cancelOrder(bobId);
+        assertEq(usdc.balanceOf(bob), 70 * (index - checkpoint) / 1e18);
+        assertLe(usdc.balanceOf(address(marketplace)), 1);
+    }
+
+    function test_RecoveryForRevokedSellerIncludesEscrowCoupons() public {
+        uint256 id = _list(alice, 100);
+        _coupon();
+        uint256 coupon = bond.pendingCoupons(address(marketplace));
+        assertGt(coupon, 0);
+        vm.startPrank(admin);
+        compliance.revoke(alice);
+        marketplace.recoverEscrowedBonds(id, charlie);
+        vm.stopPrank();
+        assertEq(usdc.balanceOf(charlie), coupon);
+        assertEq(bond.balanceOf(charlie), 100);
+        assertFalse(marketplace.getOrder(id).active);
+    }
+
+    function test_NoNewOrdersOrExitPenaltyAtUnsignalledMaturity() public {
+        uint256 id = _list(alice, 100);
+        vm.warp(maturityDate);
+        vm.prank(alice);
+        vm.expectRevert("Marketplace: bond not active");
+        marketplace.createSellOrder(address(bond), 1, FACE_VALUE);
+        uint256 cost = 100 * FACE_VALUE;
+        usdc.mint(charlie, cost);
+        vm.startPrank(charlie);
+        usdc.approve(address(marketplace), cost);
+        marketplace.fillOrder(id);
+        vm.stopPrank();
+        assertEq(usdc.balanceOf(alice), cost - cost * TRADING_FEE_BPS / 10_000);
     }
 }

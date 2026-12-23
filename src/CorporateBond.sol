@@ -2,6 +2,7 @@
 pragma solidity 0.8.24;
 
 import {ERC20Upgradeable} from "@openzeppelin/contracts-upgradeable/token/ERC20/ERC20Upgradeable.sol";
+import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {AccessControlUpgradeable} from "@openzeppelin/contracts-upgradeable/access/AccessControlUpgradeable.sol";
@@ -12,32 +13,15 @@ import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Ini
 import {BondaryFeeCollector} from "./BondaryFeeCollector.sol";
 import {IERC3643, ICompliance, IIdentity, IIdentityRegistry} from "./interfaces/IERC3643.sol";
 
-/**
- * @title CorporateBond
- * @notice Token ERC-20 representant une obligation corporate tokenisee.
- *
- *  --- Audit H1 fixes (mai 2026) ---------------------------------------------
- *    S-01  repayPrincipal() paie automatiquement le coupon-stub final.
- *    S-02  mint() AGENT plafonne a 1% de totalIssuance par fenetre 24h.
- *    S-03  setEmergencyRedemptionRate -> propose/execute timelock 7 jours.
- *    S-04  UPGRADE_DELAY 48h -> 7 jours.
- *    S-05  Bond ne se binde plus lui-meme (factory s'en charge).
- *  --- H1 hotfix (Remix compile) ---------------------------------------------
- *    - Supprime __UUPSUpgradeable_init() (retire en OpenZeppelin v5).
- *    - Split initialize() en _validateInitArgs / _grantInitRoles / _initStorage
- *      pour rester sous la limite de 16 slots EVM SANS viaIR.
- *  --------------------------------------------------------------------------
- */
-contract CorporateBond is
+/// @dev Shared layout for the proxy implementation and its fixed configuration
+/// module. Keep fields in proxy order, including the reserved gap.
+abstract contract BondStorage is
     Initializable,
     ERC20Upgradeable,
     AccessControlUpgradeable,
     PausableUpgradeable,
-    ReentrancyGuardUpgradeable,
-    UUPSUpgradeable,
-    IERC3643
+    ReentrancyGuardUpgradeable
 {
-    using SafeERC20 for IERC20;
 
     // -------------------------------------------------------------------------
     //  Constantes
@@ -57,6 +41,132 @@ contract CorporateBond is
     uint256 public constant AGENT_MINT_CAP_BPS         = 100;     // 1.0% par jour
     uint256 public constant EMERGENCY_REDEMPTION_DELAY = 7 days;
     uint256 public constant EMERGENCY_GRACE_PERIOD     = 30 days;
+
+    // -------------------------------------------------------------------------
+    //  Storage
+    // -------------------------------------------------------------------------
+
+    CorporateBond.BondTerms public terms;
+    CorporateBond.State public state;
+
+    mapping(address => uint256) public subscriptions;
+    mapping(address => uint256) public paymentDeposited;
+    mapping(address => bool)    public allocationClaimed;
+    uint256 public totalSubscribed;
+    uint256 public totalPaymentReceived;
+
+    uint256 public issueDate;
+    uint256 public nextCouponDate;
+    uint256 public couponsPaid;
+
+    uint256 public totalCouponPerToken;
+    uint256 public couponEligibleSupply;
+    mapping(address => uint256) internal _couponCheckpoint;
+    mapping(address => uint256) internal _pendingCoupons;
+
+    uint256 public redemptionRate;
+
+    uint256 public earlyBuybackPool;
+    uint256 public earlyBuybackRate;
+
+    uint256 public setupFeeBps;
+    uint256 public platformCouponFeeBps;
+    BondaryFeeCollector public feeCollector;
+
+    string internal _tokenName;
+    string internal _tokenSymbol;
+    address internal _tokenOnchainID;
+    IIdentityRegistry internal _identityRegistry;
+    ICompliance internal _tokenCompliance;
+    mapping(address => bool) internal _frozen;
+    mapping(address => uint256) internal _frozenTokens;
+    bool internal _forcedTransferInProgress;
+
+    address public pendingUpgradeImpl;
+    uint256 public pendingUpgradeTimestamp;
+
+    // --- H1 storage additions
+    uint256 internal _agentMintWindowStart;
+    uint256 internal _agentMintInWindow;
+    bool public finalCouponPaid;
+    uint256 public proposedEmergencyRedemptionRate;
+    uint256 public proposedEmergencyRedemptionTimestamp;
+
+    // Carry fractional payment units across transfers and coupon claims.
+    mapping(address => uint256) internal _couponRemainder;
+    // Only new issues have complete coupon accounting from inception.
+    bool internal _trackFractions;
+    uint256 public unallocatedCouponUnits;
+    mapping(address => bool) internal _listed;
+    address[] internal _participants;
+    address[] internal _heap;
+    uint256 internal _cursor;
+    uint256[38] private __gap;
+
+    event CouponUnitAssigned(address indexed holder);
+
+    // -------------------------------------------------------------------------
+    //  Events
+    // -------------------------------------------------------------------------
+
+    event Subscribed(address indexed investor, uint256 bonds, uint256 payment);
+    event SubscriptionCancelled(address indexed investor, uint256 bonds, uint256 refund);
+    event AllocationClaimed(address indexed investor, uint256 bonds);
+    event BondActivated(uint256 totalBonds, uint256 totalRaised, uint256 setupFee);
+    event BondFailed();
+    event RefundClaimed(address indexed investor, uint256 amount);
+    event CouponPaid(uint256 indexed period, uint256 totalAmount, uint256 platformFee);
+    event FinalCouponPaid(uint256 indexed period, uint256 stubPeriod, uint256 totalAmount, uint256 platformFee);
+    event CouponsClaimed(address indexed investor, uint256 amount);
+    event BulletRepaid(uint256 totalAmount, uint256 platformFee);
+    event PrincipalRepaid(uint256 principal);
+    event BondsRedeemed(address indexed investor, uint256 bonds, uint256 payment);
+    event EarlyBuybackOpened(uint256 totalFunds, uint256 ratePerBond);
+    event EarlyBuybackRedeemed(address indexed investor, uint256 bonds, uint256 payment);
+    event MaturityReached();
+    event EmergencyRedemptionProposed(uint256 rate, uint256 executableAt);
+    event EmergencyRedemptionExecuted(uint256 rate);
+    event EmergencyRedemptionCancelled(uint256 rate);
+    event EarlyBuybackPoolWithdrawn(uint256 amount);
+    event StateChanged(CorporateBond.State indexed oldState, CorporateBond.State indexed newState);
+    event UpgradeProposed(address indexed implementation, uint256 executableAt);
+    event UpgradeCancelled(address indexed implementation);
+    event IdentityRecoveryFallback(address indexed wallet, string action);
+    event AgentMintCapWindow(uint256 windowStart, uint256 mintedInWindow, uint256 cap);
+
+    modifier onlyState(CorporateBond.State _state) {
+        require(state == _state, "Bond: invalid state");
+        _;
+    }
+
+    /// @custom:oz-upgrades-unsafe-allow constructor
+    constructor() {
+        _disableInitializers();
+    }
+
+    function decimals() public pure override returns (uint8) { return 0; }
+    function name() public view override returns (string memory) { return _tokenName; }
+    function symbol() public view override returns (string memory) { return _tokenSymbol; }
+}
+
+/**
+ * @title CorporateBond
+ * @notice Token ERC-20 representant une obligation corporate tokenisee.
+ *
+ *  --- Audit H1 fixes (mai 2026) ---------------------------------------------
+ *    S-01  repayPrincipal() paie automatiquement le coupon-stub final.
+ *    S-02  mint() AGENT plafonne a 1% de totalIssuance par fenetre 24h.
+ *    S-03  setEmergencyRedemptionRate -> propose/execute timelock 7 jours.
+ *    S-04  UPGRADE_DELAY 48h -> 7 jours.
+ *    S-05  Bond ne se binde plus lui-meme (factory s'en charge).
+ *  --- H1 hotfix (Remix compile) ---------------------------------------------
+ *    - Supprime __UUPSUpgradeable_init() (retire en OpenZeppelin v5).
+ *    - Split initialize() en _validateInitArgs / _grantInitRoles / _initStorage
+ *      pour rester sous la limite de 16 slots EVM SANS viaIR.
+ *  --------------------------------------------------------------------------
+ */
+contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
+    using SafeERC20 for IERC20;
 
     // -------------------------------------------------------------------------
     //  Types
@@ -82,179 +192,21 @@ contract CorporateBond is
         address issuer;
     }
 
-    // -------------------------------------------------------------------------
-    //  Storage
-    // -------------------------------------------------------------------------
+    // Keep infrequent setup and governance code outside the EIP-170 runtime
+    // budget. The target is created with the implementation, never set by a
+    // caller. Only the explicit entry points below forward their own calldata.
+    BondConfiguration private immutable _configuration = new BondConfiguration();
 
-    BondTerms public terms;
-    State     public state;
-
-    mapping(address => uint256) public subscriptions;
-    mapping(address => uint256) public paymentDeposited;
-    mapping(address => bool)    public allocationClaimed;
-    uint256 public totalSubscribed;
-    uint256 public totalPaymentReceived;
-
-    uint256 public issueDate;
-    uint256 public nextCouponDate;
-    uint256 public couponsPaid;
-
-    uint256 public totalCouponPerToken;
-    uint256 public couponEligibleSupply;
-    mapping(address => uint256) private _couponCheckpoint;
-    mapping(address => uint256) private _pendingCoupons;
-
-    uint256 public redemptionRate;
-
-    uint256 public earlyBuybackPool;
-    uint256 public earlyBuybackRate;
-
-    uint256 public setupFeeBps;
-    uint256 public platformCouponFeeBps;
-    BondaryFeeCollector public feeCollector;
-
-    string private _tokenName;
-    string private _tokenSymbol;
-    address private _tokenOnchainID;
-    IIdentityRegistry private _identityRegistry;
-    ICompliance private _tokenCompliance;
-    mapping(address => bool) private _frozen;
-    mapping(address => uint256) private _frozenTokens;
-    bool private _forcedTransferInProgress;
-
-    address public pendingUpgradeImpl;
-    uint256 public pendingUpgradeTimestamp;
-
-    // --- H1 storage additions
-    uint256 private _agentMintWindowStart;
-    uint256 private _agentMintInWindow;
-    bool public finalCouponPaid;
-    uint256 public proposedEmergencyRedemptionRate;
-    uint256 public proposedEmergencyRedemptionTimestamp;
-
-    uint256[45] private __gap;
-
-    // -------------------------------------------------------------------------
-    //  Events
-    // -------------------------------------------------------------------------
-
-    event Subscribed(address indexed investor, uint256 bonds, uint256 payment);
-    event SubscriptionCancelled(address indexed investor, uint256 bonds, uint256 refund);
-    event AllocationClaimed(address indexed investor, uint256 bonds);
-    event BondActivated(uint256 totalBonds, uint256 totalRaised, uint256 setupFee);
-    event BondFailed();
-    event RefundClaimed(address indexed investor, uint256 amount);
-    event CouponPaid(uint256 indexed period, uint256 totalAmount, uint256 platformFee);
-    event FinalCouponPaid(uint256 indexed period, uint256 stubPeriod, uint256 totalAmount, uint256 platformFee);
-    event CouponsClaimed(address indexed investor, uint256 amount);
-    event BulletRepaid(uint256 totalAmount, uint256 platformFee);
-    event PrincipalRepaid(uint256 principal);
-    event BondsRedeemed(address indexed investor, uint256 bonds, uint256 payment);
-    event EarlyBuybackOpened(uint256 totalFunds, uint256 ratePerBond);
-    event EarlyBuybackRedeemed(address indexed investor, uint256 bonds, uint256 payment);
-    event MaturityReached();
-    event EmergencyRedemptionProposed(uint256 rate, uint256 executableAt);
-    event EmergencyRedemptionExecuted(uint256 rate);
-    event EmergencyRedemptionCancelled(uint256 rate);
-    event EarlyBuybackPoolWithdrawn(uint256 amount);
-    event StateChanged(State indexed oldState, State indexed newState);
-    event UpgradeProposed(address indexed implementation, uint256 executableAt);
-    event UpgradeCancelled(address indexed implementation);
-    event IdentityRecoveryFallback(address indexed wallet, string action);
-    event AgentMintCapWindow(uint256 windowStart, uint256 mintedInWindow, uint256 cap);
-
-    modifier onlyState(State _state) {
-        require(state == _state, "Bond: invalid state");
-        _;
-    }
-
-    /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() {
-        _disableInitializers();
+    function _configure() private {
+        Address.functionDelegateCall(address(_configuration), msg.data);
     }
 
     function initialize(
-        string  memory _name,
-        string  memory _symbol,
-        BondTerms calldata _terms,
-        uint256 _setupFeeBps,
-        uint256 _platformCouponFeeBps,
-        address _compliance,
-        address _feeCollector,
-        address admin
-    ) external initializer {
-        __ERC20_init(_name, _symbol);
-        __AccessControl_init();
-        __Pausable_init();
-        __ReentrancyGuard_init();
-        // __UUPSUpgradeable_init() is removed in OpenZeppelin v5 — no state to init.
-
-        _validateInitArgs(_terms, _setupFeeBps, _platformCouponFeeBps, _feeCollector, admin);
-        _grantInitRoles(_terms.issuer, admin);
-        _initStorage(_name, _symbol, _terms, _setupFeeBps, _platformCouponFeeBps, _feeCollector);
-
-        _setIdentityRegistry(_compliance);
-        _setComplianceInitial(_compliance);
-        emit UpdatedTokenInformation(_tokenName, _tokenSymbol, decimals(), TOKEN_VERSION, _tokenOnchainID);
+        string calldata, string calldata, BondTerms calldata,
+        uint256, uint256, address, address, address
+    ) external {
+        _configure();
     }
-
-    /// @dev Split out of `initialize` to keep the stack within the 16-slot
-    ///      EVM limit when compiling without `viaIR` (e.g. default Remix).
-    function _validateInitArgs(
-        BondTerms calldata _terms,
-        uint256 _setupFeeBps,
-        uint256 _platformCouponFeeBps,
-        address _feeCollector,
-        address admin
-    ) private view {
-        require(admin != address(0),                              "Bond: zero admin");
-        require(_terms.totalIssuance > 0,                        "Bond: zero issuance");
-        require(_terms.softCap <= _terms.totalIssuance,          "Bond: softCap > totalIssuance");
-        require(_terms.issuancePrice > 0,                        "Bond: zero price");
-        require(_terms.faceValue > 0,                            "Bond: zero faceValue");
-        require(_terms.couponRate > 0,                           "Bond: zero rate");
-        require(_terms.couponRate < BPS_DENOMINATOR,             "Bond: rate >= 100%");
-        require(
-            _terms.paymentMode == PaymentMode.BULLET || _terms.couponFrequency >= 1 days,
-            "Bond: couponFrequency must be >= 1 day for COUPON mode"
-        );
-        require(_terms.maturityDate > block.timestamp,           "Bond: maturity in past");
-        require(_terms.subscriptionEnd > block.timestamp,        "Bond: subscriptionEnd in past");
-        require(_terms.subscriptionEnd < _terms.maturityDate,    "Bond: end after maturity");
-        require(_terms.paymentToken != address(0),               "Bond: zero payment token");
-        require(_terms.issuer != address(0),                     "Bond: zero issuer");
-        require(_feeCollector != address(0),                     "Bond: zero feeCollector");
-        require(_setupFeeBps < BPS_DENOMINATOR,                  "Bond: setup fee >= 100%");
-        require(_platformCouponFeeBps < BPS_DENOMINATOR,         "Bond: platform fee >= 100%");
-    }
-
-    function _grantInitRoles(address issuer_, address admin) private {
-        _grantRole(DEFAULT_ADMIN_ROLE, admin);
-        _grantRole(ADMIN_ROLE, admin);
-        _grantRole(AGENT_ROLE, admin);
-        _grantRole(ISSUER_ROLE, issuer_);
-    }
-
-    function _initStorage(
-        string memory _name,
-        string memory _symbol,
-        BondTerms calldata _terms,
-        uint256 _setupFeeBps,
-        uint256 _platformCouponFeeBps,
-        address _feeCollector
-    ) private {
-        _tokenName           = _name;
-        _tokenSymbol         = _symbol;
-        terms                = _terms;
-        setupFeeBps          = _setupFeeBps;
-        platformCouponFeeBps = _platformCouponFeeBps;
-        feeCollector         = BondaryFeeCollector(_feeCollector);
-        state                = State.SUBSCRIPTION;
-    }
-
-    function decimals() public pure override returns (uint8) { return 0; }
-    function name() public view override returns (string memory) { return _tokenName; }
-    function symbol() public view override returns (string memory) { return _tokenSymbol; }
 
     function _update(address from, address to, uint256 value) internal override {
         if (!_forcedTransferInProgress) {
@@ -273,7 +225,8 @@ contract CorporateBond is
             require(_identityRegistry.isVerified(to), "Bond: recipient not compliant");
         }
 
-        if (terms.paymentMode == PaymentMode.COUPON && state == State.ACTIVE) {
+        // Crystallize coupons before every balance change, even after maturity.
+        if (totalCouponPerToken != 0) {
             if (from != address(0)) _accrueCoupon(from);
             if (to   != address(0)) _accrueCoupon(to);
         }
@@ -301,7 +254,7 @@ contract CorporateBond is
         require(_identityRegistry.isVerified(msg.sender), "Bond: not compliant");
         require(bondAmount > 0,                          "Bond: zero amount");
 
-        uint256 remaining = terms.totalIssuance - totalSubscribed;
+        uint256 remaining = terms.totalIssuance - totalSubscribed - totalSupply();
         require(remaining > 0, "Bond: fully subscribed");
         require(bondAmount <= remaining, "Bond: exceeds remaining capacity");
 
@@ -356,8 +309,8 @@ contract CorporateBond is
         IERC20(terms.paymentToken).safeTransfer(terms.issuer, proceeds);
 
         issueDate            = terms.subscriptionEnd;
-        nextCouponDate       = block.timestamp + terms.couponFrequency;
-        couponEligibleSupply = totalSubscribed;
+        nextCouponDate       = issueDate + terms.couponFrequency;
+        couponEligibleSupply = totalSubscribed + totalSupply();
 
         _changeState(State.ACTIVE);
         emit BondActivated(totalSubscribed, raised, setupFee);
@@ -383,10 +336,9 @@ contract CorporateBond is
         allocationClaimed[msg.sender] = true;
         _mint(msg.sender, bonds);
 
-        if (terms.paymentMode == PaymentMode.COUPON && totalCouponPerToken > 0) {
-            _pendingCoupons[msg.sender] += (bonds * totalCouponPerToken) / PRECISION;
-            _couponCheckpoint[msg.sender] = totalCouponPerToken;
-        }
+        // _mint checkpoints any existing holdings. Only the reserved allocation
+        // is entitled to retroactive coupons from the issue date.
+        if (totalCouponPerToken != 0) _creditCoupon(msg.sender, bonds * totalCouponPerToken);
         emit AllocationClaimed(msg.sender, bonds);
     }
 
@@ -404,13 +356,19 @@ contract CorporateBond is
     function payCoupon() external nonReentrant onlyState(State.ACTIVE) {
         require(terms.paymentMode == PaymentMode.COUPON, "Bond: not coupon mode");
         require(hasRole(ISSUER_ROLE, msg.sender), "Bond: not issuer");
-        require(block.timestamp >= nextCouponDate, "Bond: coupon not due");
+        require(block.timestamp >= nextCouponDate && nextCouponDate <= terms.maturityDate, "Bond: coupon not due");
         require(couponEligibleSupply > 0,          "Bond: no bonds in circulation");
 
         uint256 couponAmount = expectedCouponAmount();
         require(couponAmount > 0, "Bond: zero coupon");
 
-        uint256 platformFee = (couponAmount * platformCouponFeeBps) / BPS_DENOMINATOR;
+        uint256 platformFee = _fundCoupon(couponAmount);
+        nextCouponDate += terms.couponFrequency;
+        emit CouponPaid(couponsPaid, couponAmount, platformFee);
+    }
+
+    function _fundCoupon(uint256 couponAmount) private returns (uint256 platformFee) {
+        platformFee = (couponAmount * platformCouponFeeBps) / BPS_DENOMINATOR;
         uint256 netCoupon   = couponAmount - platformFee;
 
         IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(this), netCoupon);
@@ -418,11 +376,12 @@ contract CorporateBond is
             IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(feeCollector), platformFee);
             feeCollector.notifyFeeReceived(terms.paymentToken, platformFee, BondaryFeeCollector.FeeType.COUPON);
         }
+        if (_trackFractions) unallocatedCouponUnits += netCoupon;
         totalCouponPerToken += (netCoupon * PRECISION) / couponEligibleSupply;
         couponsPaid++;
-        nextCouponDate += terms.couponFrequency;
-        emit CouponPaid(couponsPaid, couponAmount, platformFee);
     }
+
+    function settleCouponRounding(uint256) external { _configure(); }
 
     function claimCoupons() external nonReentrant {
         require(terms.paymentMode == PaymentMode.COUPON, "Bond: not coupon mode");
@@ -452,8 +411,7 @@ contract CorporateBond is
         require(redemptionRate == 0, "Bond: already repaid");
 
         uint256 principal     = couponEligibleSupply * terms.faceValue;
-        uint256 totalInterest = (principal * terms.couponRate * (terms.maturityDate - issueDate)) /
-            (BPS_DENOMINATOR * YEAR_IN_SECONDS);
+        uint256 totalInterest = _interest(terms.maturityDate - issueDate);
         uint256 platformFee   = (totalInterest * platformCouponFeeBps) / BPS_DENOMINATOR;
         uint256 netInterest   = totalInterest - platformFee;
         uint256 totalNet      = principal + netInterest;
@@ -489,26 +447,10 @@ contract CorporateBond is
 
     /// @dev S-01 stub coupon, extracted to keep `repayPrincipal` stack shallow.
     function _payFinalStubCoupon() private {
-        uint256 lastCouponDate = couponsPaid == 0
-            ? issueDate
-            : nextCouponDate - terms.couponFrequency;
-        if (terms.maturityDate <= lastCouponDate) return;
-
-        uint256 stubPeriod = terms.maturityDate - lastCouponDate;
-        uint256 stubGross  = (couponEligibleSupply * terms.faceValue * terms.couponRate * stubPeriod) /
-            (BPS_DENOMINATOR * YEAR_IN_SECONDS);
+        uint256 stubPeriod = _finalCouponPeriod();
+        uint256 stubGross = _interest(stubPeriod);
         if (stubGross == 0) return;
-
-        uint256 stubFee = (stubGross * platformCouponFeeBps) / BPS_DENOMINATOR;
-        uint256 stubNet = stubGross - stubFee;
-
-        IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(this), stubNet);
-        if (stubFee > 0) {
-            IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(feeCollector), stubFee);
-            feeCollector.notifyFeeReceived(terms.paymentToken, stubFee, BondaryFeeCollector.FeeType.COUPON);
-        }
-        totalCouponPerToken += (stubNet * PRECISION) / couponEligibleSupply;
-        couponsPaid++;
+        uint256 stubFee = _fundCoupon(stubGross);
         emit FinalCouponPaid(couponsPaid, stubPeriod, stubGross, stubFee);
     }
 
@@ -519,65 +461,20 @@ contract CorporateBond is
         require(balanceOf(msg.sender) >= bondAmount,    "Bond: insufficient bonds");
         require(redemptionRate > 0,                     "Bond: principal not deposited");
 
-        if (terms.paymentMode == PaymentMode.COUPON) {
-            _accrueCoupon(msg.sender);
-        }
         uint256 payout = (bondAmount * redemptionRate) / PRECISION;
         _burnBondTokens(msg.sender, bondAmount);
+        payout += _pendingCoupons[msg.sender];
+        _pendingCoupons[msg.sender] = 0;
         IERC20(terms.paymentToken).safeTransfer(msg.sender, payout);
-
-        uint256 pendingCoupon = _pendingCoupons[msg.sender];
-        if (pendingCoupon > 0) {
-            _pendingCoupons[msg.sender] = 0;
-            IERC20(terms.paymentToken).safeTransfer(msg.sender, pendingCoupon);
-        }
-        emit BondsRedeemed(msg.sender, bondAmount, payout + pendingCoupon);
+        emit BondsRedeemed(msg.sender, bondAmount, payout);
         if (couponEligibleSupply == 0) {
             _changeState(State.CLOSED);
         }
     }
 
-    // ------- S-03 : Emergency redemption rate avec timelock 7 jours ----------
-
-    function proposeEmergencyRedemptionRate(uint256 rate)
-        external
-        onlyRole(ADMIN_ROLE)
-        onlyState(State.MATURED)
-    {
-        require(redemptionRate == 0, "Bond: already repaid");
-        require(rate > 0, "Bond: zero rate");
-        require(
-            block.timestamp >= terms.maturityDate + EMERGENCY_GRACE_PERIOD,
-            "Bond: grace period not expired"
-        );
-        require(proposedEmergencyRedemptionRate == 0, "Bond: proposal already pending");
-        proposedEmergencyRedemptionRate = rate;
-        proposedEmergencyRedemptionTimestamp = block.timestamp + EMERGENCY_REDEMPTION_DELAY;
-        emit EmergencyRedemptionProposed(rate, proposedEmergencyRedemptionTimestamp);
-    }
-
-    function executeEmergencyRedemptionRate()
-        external
-        onlyRole(ADMIN_ROLE)
-        onlyState(State.MATURED)
-    {
-        require(redemptionRate == 0, "Bond: already repaid");
-        uint256 rate = proposedEmergencyRedemptionRate;
-        require(rate > 0, "Bond: no proposal pending");
-        require(block.timestamp >= proposedEmergencyRedemptionTimestamp, "Bond: timelocked");
-        redemptionRate = rate;
-        proposedEmergencyRedemptionRate = 0;
-        proposedEmergencyRedemptionTimestamp = 0;
-        emit EmergencyRedemptionExecuted(rate);
-    }
-
-    function cancelEmergencyRedemptionRate() external onlyRole(ADMIN_ROLE) {
-        uint256 cancelled = proposedEmergencyRedemptionRate;
-        require(cancelled > 0, "Bond: no proposal pending");
-        proposedEmergencyRedemptionRate = 0;
-        proposedEmergencyRedemptionTimestamp = 0;
-        emit EmergencyRedemptionCancelled(cancelled);
-    }
+    function proposeEmergencyRedemptionRate(uint256) external { _configure(); }
+    function executeEmergencyRedemptionRate() external { _configure(); }
+    function cancelEmergencyRedemptionRate() external { _configure(); }
 
     // ------- EARLY BUYBACK ---------------------------------------------------
 
@@ -606,6 +503,7 @@ contract CorporateBond is
     }
 
     function redeemEarly(uint256 bondAmount) external nonReentrant onlyState(State.ACTIVE) {
+        require(block.timestamp < terms.maturityDate, "Bond: already matured");
         require(earlyBuybackPool > 0,                "Bond: no buyback pool");
         require(bondAmount > 0,                      "Bond: zero amount");
         require(balanceOf(msg.sender) >= bondAmount, "Bond: insufficient bonds");
@@ -613,9 +511,6 @@ contract CorporateBond is
         uint256 payout = (bondAmount * earlyBuybackRate) / PRECISION;
         require(payout <= earlyBuybackPool,          "Bond: pool exhausted");
 
-        if (terms.paymentMode == PaymentMode.COUPON) {
-            _accrueCoupon(msg.sender);
-        }
         earlyBuybackPool -= payout;
         _burnBondTokens(msg.sender, bondAmount);
         IERC20(terms.paymentToken).safeTransfer(msg.sender, payout);
@@ -639,61 +534,65 @@ contract CorporateBond is
     function _accrueCoupon(address account) internal {
         uint256 checkpoint = _couponCheckpoint[account];
         if (totalCouponPerToken > checkpoint) {
-            uint256 earned = (balanceOf(account) * (totalCouponPerToken - checkpoint)) / PRECISION;
-            _pendingCoupons[account] += earned;
+            _creditCoupon(account, balanceOf(account) * (totalCouponPerToken - checkpoint));
             _couponCheckpoint[account] = totalCouponPerToken;
         }
     }
 
+    function _creditCoupon(address account, uint256 scaled) private {
+        scaled += _couponRemainder[account];
+        if (_trackFractions) {
+            unallocatedCouponUnits -= scaled / PRECISION;
+            if (!_listed[account] && scaled % PRECISION != 0) {
+                _listed[account] = true;
+                _participants.push(account);
+            }
+        }
+        _pendingCoupons[account] += scaled / PRECISION;
+        _couponRemainder[account] = scaled % PRECISION;
+    }
+
     // ------- VIEWS -----------------------------------------------------------
 
-    function expectedCouponAmount() public view returns (uint256) {
-        return (couponEligibleSupply * terms.faceValue * terms.couponRate * terms.couponFrequency)
+    function _interest(uint256 duration) private view returns (uint256) {
+        return (couponEligibleSupply * terms.faceValue * terms.couponRate * duration)
             / (BPS_DENOMINATOR * YEAR_IN_SECONDS);
+    }
+
+    function expectedCouponAmount() public view returns (uint256) {
+        return _interest(terms.couponFrequency);
     }
 
     function expectedBulletRepayment() public view returns (uint256) {
         if (issueDate == 0) return 0;
-        uint256 principal = couponEligibleSupply * terms.faceValue;
-        uint256 duration  = terms.maturityDate - issueDate;
-        uint256 interest  = (principal * terms.couponRate * duration)
-            / (BPS_DENOMINATOR * YEAR_IN_SECONDS);
-        return principal + interest;
+        return couponEligibleSupply * terms.faceValue + _interest(terms.maturityDate - issueDate);
+    }
+
+    function _finalCouponPeriod() private view returns (uint256) {
+        uint256 lastCouponDate = couponsPaid == 0 ? issueDate : nextCouponDate - terms.couponFrequency;
+        return terms.maturityDate > lastCouponDate ? terms.maturityDate - lastCouponDate : 0;
     }
 
     function expectedFinalCouponAmount() external view returns (uint256) {
-        if (terms.paymentMode != PaymentMode.COUPON) return 0;
-        if (finalCouponPaid) return 0;
-        if (block.timestamp < terms.maturityDate) return 0;
-
-        uint256 lastCouponDate = couponsPaid == 0
-            ? issueDate
-            : nextCouponDate - terms.couponFrequency;
-        if (terms.maturityDate <= lastCouponDate) return 0;
-
-        uint256 stubPeriod = terms.maturityDate - lastCouponDate;
-        return (couponEligibleSupply * terms.faceValue * terms.couponRate * stubPeriod)
-            / (BPS_DENOMINATOR * YEAR_IN_SECONDS);
+        if (terms.paymentMode != PaymentMode.COUPON || finalCouponPaid || block.timestamp < terms.maturityDate) return 0;
+        return _interest(_finalCouponPeriod());
     }
 
     function pendingCoupons(address account) external view returns (uint256) {
-        uint256 checkpoint = _couponCheckpoint[account];
-        uint256 accruing   = 0;
-        if (totalCouponPerToken > checkpoint) {
-            accruing = (balanceOf(account) * (totalCouponPerToken - checkpoint)) / PRECISION;
-        }
-        return _pendingCoupons[account] + accruing;
+        uint256 scaled = balanceOf(account) * (totalCouponPerToken - _couponCheckpoint[account]);
+        return _pendingCoupons[account] + (scaled + _couponRemainder[account]) / PRECISION;
     }
 
     function getTerms() external view returns (BondTerms memory) { return terms; }
     function totalRaised() external view returns (uint256) { return totalPaymentReceived; }
 
     function remainingAgentMintCap() external view returns (uint256) {
-        if (state != State.ACTIVE) return type(uint256).max;
+        uint256 headroom = terms.totalIssuance - couponEligibleSupply;
+        if (state == State.SUBSCRIPTION) return headroom - totalSubscribed;
+        if (state != State.ACTIVE || block.timestamp >= terms.maturityDate) return 0;
         uint256 cap = (terms.totalIssuance * AGENT_MINT_CAP_BPS) / BPS_DENOMINATOR;
-        if (block.timestamp >= _agentMintWindowStart + 1 days) return cap;
-        if (_agentMintInWindow >= cap) return 0;
-        return cap - _agentMintInWindow;
+        if (block.timestamp < _agentMintWindowStart + 1 days) cap -= _agentMintInWindow;
+        return headroom < cap ? headroom : cap;
     }
 
     // ------- ERC-3643 token API ----------------------------------------------
@@ -705,30 +604,11 @@ contract CorporateBond is
     function isFrozen(address userAddress) external view override returns (bool) { return _frozen[userAddress]; }
     function getFrozenTokens(address userAddress) external view override returns (uint256) { return _frozenTokens[userAddress]; }
 
-    function setName(string calldata newName) external override onlyRole(DEFAULT_ADMIN_ROLE) {
-        require(bytes(newName).length > 0, "Bond: empty name");
-        _tokenName = newName;
-        emit UpdatedTokenInformation(_tokenName, _tokenSymbol, decimals(), TOKEN_VERSION, _tokenOnchainID);
-    }
-
-    function setSymbol(string calldata newSymbol) external override onlyRole(DEFAULT_ADMIN_ROLE) {
-        require(bytes(newSymbol).length > 0, "Bond: empty symbol");
-        _tokenSymbol = newSymbol;
-        emit UpdatedTokenInformation(_tokenName, _tokenSymbol, decimals(), TOKEN_VERSION, _tokenOnchainID);
-    }
-
-    function setOnchainID(address newOnchainID) external override onlyRole(DEFAULT_ADMIN_ROLE) {
-        _tokenOnchainID = newOnchainID;
-        emit UpdatedTokenInformation(_tokenName, _tokenSymbol, decimals(), TOKEN_VERSION, _tokenOnchainID);
-    }
-
-    function setIdentityRegistry(address newIdentityRegistry) external override onlyRole(DEFAULT_ADMIN_ROLE) {
-        _setIdentityRegistry(newIdentityRegistry);
-    }
-
-    function setCompliance(address newCompliance) external override onlyRole(DEFAULT_ADMIN_ROLE) {
-        _setCompliance(newCompliance);
-    }
+    function setName(string calldata) external override { _configure(); }
+    function setSymbol(string calldata) external override { _configure(); }
+    function setOnchainID(address) external override { _configure(); }
+    function setIdentityRegistry(address) external override { _configure(); }
+    function setCompliance(address) external override { _configure(); }
 
     function setAddressFrozen(address userAddress, bool freeze) public override onlyRole(AGENT_ROLE) {
         _frozen[userAddress] = freeze;
@@ -759,6 +639,7 @@ contract CorporateBond is
             "Bond: mint only allowed during subscription or active"
         );
         if (state == State.ACTIVE) {
+            require(block.timestamp < terms.maturityDate, "Bond: already matured");
             if (block.timestamp >= _agentMintWindowStart + 1 days) {
                 _agentMintWindowStart = block.timestamp;
                 _agentMintInWindow = 0;
@@ -768,11 +649,15 @@ contract CorporateBond is
             _agentMintInWindow += amount;
             emit AgentMintCapWindow(_agentMintWindowStart, _agentMintInWindow, cap);
         }
+        // Subscriptions are reserved even before holders claim their tokens.
+        uint256 reserved = state == State.SUBSCRIPTION ? totalSubscribed : 0;
+        require(couponEligibleSupply + reserved + amount <= terms.totalIssuance, "Bond: exceeds remaining capacity");
         couponEligibleSupply += amount;
         _mint(to, amount);
     }
 
     function burn(address userAddress, uint256 amount) public override onlyRole(AGENT_ROLE) {
+        require(redemptionRate == 0, "Bond: already repaid");
         _agentBurnBondTokens(userAddress, amount);
     }
 
@@ -813,6 +698,13 @@ contract CorporateBond is
         bool wasFrozen = _frozen[lostWallet];
 
         _forceTransferTokens(lostWallet, newWallet, recoveredBalance);
+
+        // The transfer crystallized old coupons. Move those rights before the
+        // old identity is removed, including fractions of a payment unit.
+        _pendingCoupons[newWallet] += _pendingCoupons[lostWallet];
+        delete _pendingCoupons[lostWallet];
+        _creditCoupon(newWallet, _couponRemainder[lostWallet]);
+        delete _couponRemainder[lostWallet];
 
         if (frozenAmount > 0) {
             _freezePartialTokens(newWallet, frozenAmount);
@@ -915,31 +807,6 @@ contract CorporateBond is
         emit UpgradeCancelled(oldPending);
     }
 
-    function _setIdentityRegistry(address newIdentityRegistry) internal {
-        require(newIdentityRegistry != address(0), "Bond: zero identity registry");
-        _identityRegistry = IIdentityRegistry(newIdentityRegistry);
-        emit IdentityRegistryAdded(newIdentityRegistry);
-    }
-
-    function _setComplianceInitial(address newCompliance) internal {
-        require(newCompliance != address(0), "Bond: zero compliance");
-        _tokenCompliance = ICompliance(newCompliance);
-        emit ComplianceAdded(newCompliance);
-    }
-
-    function _setCompliance(address newCompliance) internal {
-        require(newCompliance != address(0), "Bond: zero compliance");
-        if (address(_tokenCompliance) != address(0)) {
-            try _tokenCompliance.unbindToken(address(this)) {} catch {}
-        }
-        require(
-            ICompliance(newCompliance).isTokenBound(address(this)),
-            "Bond: not bound on new compliance"
-        );
-        _tokenCompliance = ICompliance(newCompliance);
-        emit ComplianceAdded(newCompliance);
-    }
-
     function _freezePartialTokens(address userAddress, uint256 amount) internal {
         require(userAddress != address(0), "Bond: zero user");
         require(balanceOf(userAddress) >= _frozenTokens[userAddress] + amount, "Bond: amount exceeds balance");
@@ -968,37 +835,23 @@ contract CorporateBond is
 
     function _burnBondTokens(address userAddress, uint256 amount) internal {
         require(balanceOf(userAddress) >= amount, "Bond: insufficient bonds");
-        if (state == State.ACTIVE) {
-            require(_identityRegistry.isVerified(userAddress), "Bond: holder not compliant");
-            require(!_frozen[userAddress], "Bond: wallet frozen");
-        }
+        require(_identityRegistry.isVerified(userAddress), "Bond: holder not compliant");
+        require(!_frozen[userAddress], "Bond: wallet frozen");
         require(amount <= balanceOf(userAddress) - _frozenTokens[userAddress], "Bond: insufficient free balance");
-        _decreaseCouponEligibleSupply(amount);
+        couponEligibleSupply -= amount;
         _burn(userAddress, amount);
     }
 
     function _agentBurnBondTokens(address userAddress, uint256 amount) internal {
         require(balanceOf(userAddress) >= amount, "Bond: insufficient bonds");
-        if (terms.paymentMode == PaymentMode.COUPON && state == State.ACTIVE) {
-            _accrueCoupon(userAddress);
-        }
         uint256 freeBalance = balanceOf(userAddress) - _frozenTokens[userAddress];
         if (amount > freeBalance) {
             uint256 tokensToUnfreeze = amount - freeBalance;
             _frozenTokens[userAddress] -= tokensToUnfreeze;
             emit TokensUnfrozen(userAddress, tokensToUnfreeze);
         }
-        _decreaseCouponEligibleSupply(amount);
+        couponEligibleSupply -= amount;
         _burn(userAddress, amount);
-    }
-
-    function _decreaseCouponEligibleSupply(uint256 amount) internal {
-        if (couponEligibleSupply == 0) return;
-        if (amount >= couponEligibleSupply) {
-            couponEligibleSupply = 0;
-        } else {
-            couponEligibleSupply -= amount;
-        }
     }
 
     function _authorizeUpgrade(address newImplementation)
@@ -1015,5 +868,237 @@ contract CorporateBond is
     function _changeState(State newState) internal {
         emit StateChanged(state, newState);
         state = newState;
+    }
+}
+
+/// @dev Executes in proxy storage. The inherited constructor disables direct
+/// initialization. Authorization and initializer checks run here with the
+/// original caller, before any changes to the proxy.
+contract BondConfiguration is BondStorage {
+    function _higher(address x, address y) private view returns (bool) {
+        uint256 a = _couponRemainder[x];
+        uint256 b = _couponRemainder[y];
+        return a > b || (a == b && x < y);
+    }
+
+    /// After the final burn every holder's whole units have been credited.
+    /// Rank fractions once, then award one unit per winner via claimCoupons.
+    function settleCouponRounding(uint256 steps) external onlyState(CorporateBond.State.CLOSED) {
+        require(steps > 0 && steps <= 64, "Bond: invalid steps");
+        for (uint256 i; i < steps && unallocatedCouponUnits != 0; ++i) {
+            if (_cursor < _participants.length) {
+                address account = _participants[_cursor++];
+                if (_couponRemainder[account] == 0) continue;
+                uint256 pos = _heap.length;
+                _heap.push(account);
+                while (pos != 0) {
+                    uint256 parent = (pos - 1) / 2;
+                    if (!_higher(account, _heap[parent])) break;
+                    _heap[pos] = _heap[parent];
+                    pos = parent;
+                }
+                _heap[pos] = account;
+            } else {
+                if (_heap.length == 0) break;
+                address winner = _heap[0];
+                ++_pendingCoupons[winner];
+                --unallocatedCouponUnits;
+                emit CouponUnitAssigned(winner);
+                address last = _heap[_heap.length - 1];
+                _heap.pop();
+                if (_heap.length == 0) break;
+                uint256 pos;
+                while (2 * pos + 1 < _heap.length) {
+                    uint256 child = 2 * pos + 1;
+                    if (child + 1 < _heap.length && _higher(_heap[child + 1], _heap[child])) ++child;
+                    if (!_higher(_heap[child], last)) break;
+                    _heap[pos] = _heap[child];
+                    pos = child;
+                }
+                _heap[pos] = last;
+            }
+        }
+    }
+
+    using SafeERC20 for IERC20;
+
+    function initialize(
+        string  memory _name,
+        string  memory _symbol,
+        CorporateBond.BondTerms calldata _terms,
+        uint256 _setupFeeBps,
+        uint256 _platformCouponFeeBps,
+        address _compliance,
+        address _feeCollector,
+        address admin
+    ) external initializer {
+        __ERC20_init(_name, _symbol);
+        __AccessControl_init();
+        __Pausable_init();
+        __ReentrancyGuard_init();
+
+        _validateInitArgs(_terms, _setupFeeBps, _platformCouponFeeBps, _feeCollector, admin);
+        _grantInitRoles(_terms.issuer, admin);
+        _trackFractions = true;
+        _initStorage(_name, _symbol, _terms, _setupFeeBps, _platformCouponFeeBps, _feeCollector);
+
+        _setIdentityRegistry(_compliance);
+        _setComplianceInitial(_compliance);
+        emit IERC3643.UpdatedTokenInformation(_tokenName, _tokenSymbol, decimals(), TOKEN_VERSION, _tokenOnchainID);
+    }
+
+    /// @dev Split out of `initialize` to keep the stack within the 16-slot
+    ///      EVM limit when compiling without `viaIR` (e.g. default Remix).
+    function _validateInitArgs(
+        CorporateBond.BondTerms calldata _terms,
+        uint256 _setupFeeBps,
+        uint256 _platformCouponFeeBps,
+        address _feeCollector,
+        address admin
+    ) private view {
+        require(admin != address(0),                              "Bond: zero admin");
+        require(_terms.totalIssuance > 0,                        "Bond: zero issuance");
+        require(_terms.softCap <= _terms.totalIssuance,          "Bond: softCap > totalIssuance");
+        require(_terms.issuancePrice > 0,                        "Bond: zero price");
+        require(_terms.faceValue > 0,                            "Bond: zero faceValue");
+        require(_terms.couponRate > 0,                           "Bond: zero rate");
+        require(_terms.couponRate < BPS_DENOMINATOR,             "Bond: rate >= 100%");
+        require(
+            _terms.paymentMode == CorporateBond.PaymentMode.BULLET || _terms.couponFrequency >= 1 days,
+            "Bond: couponFrequency must be >= 1 day for COUPON mode"
+        );
+        require(_terms.maturityDate > block.timestamp,           "Bond: maturity in past");
+        require(_terms.subscriptionEnd > block.timestamp,        "Bond: subscriptionEnd in past");
+        require(_terms.subscriptionEnd < _terms.maturityDate,    "Bond: end after maturity");
+        require(_terms.paymentToken != address(0),               "Bond: zero payment token");
+        require(_terms.paymentToken.code.length > 0,              "Bond: invalid payment token");
+        require(_terms.issuer != address(0),                     "Bond: zero issuer");
+        require(_feeCollector != address(0),                     "Bond: zero feeCollector");
+        require(_feeCollector.code.length > 0,                    "Bond: invalid feeCollector");
+        require(_setupFeeBps < BPS_DENOMINATOR,                  "Bond: setup fee >= 100%");
+        require(_platformCouponFeeBps < BPS_DENOMINATOR,         "Bond: platform fee >= 100%");
+    }
+
+    function _grantInitRoles(address issuer_, address admin) private {
+        _grantRole(DEFAULT_ADMIN_ROLE, admin);
+        _grantRole(ADMIN_ROLE, admin);
+        _grantRole(AGENT_ROLE, admin);
+        _grantRole(ISSUER_ROLE, issuer_);
+    }
+
+    function _initStorage(
+        string memory _name,
+        string memory _symbol,
+        CorporateBond.BondTerms calldata _terms,
+        uint256 _setupFeeBps,
+        uint256 _platformCouponFeeBps,
+        address _feeCollector
+    ) private {
+        _tokenName           = _name;
+        _tokenSymbol         = _symbol;
+        terms                = _terms;
+        setupFeeBps          = _setupFeeBps;
+        platformCouponFeeBps = _platformCouponFeeBps;
+        feeCollector         = BondaryFeeCollector(_feeCollector);
+        state                = CorporateBond.State.SUBSCRIPTION;
+    }
+
+    // ------- S-03 : Emergency redemption rate avec timelock 7 jours ----------
+
+    function proposeEmergencyRedemptionRate(uint256 rate)
+        external
+        onlyRole(ADMIN_ROLE)
+        onlyState(CorporateBond.State.MATURED)
+    {
+        require(redemptionRate == 0, "Bond: already repaid");
+        require(rate > 0, "Bond: zero rate");
+        require(
+            block.timestamp >= terms.maturityDate + EMERGENCY_GRACE_PERIOD,
+            "Bond: grace period not expired"
+        );
+        require(proposedEmergencyRedemptionRate == 0, "Bond: proposal already pending");
+        proposedEmergencyRedemptionRate = rate;
+        proposedEmergencyRedemptionTimestamp = block.timestamp + EMERGENCY_REDEMPTION_DELAY;
+        emit EmergencyRedemptionProposed(rate, proposedEmergencyRedemptionTimestamp);
+    }
+
+    function executeEmergencyRedemptionRate()
+        external
+        nonReentrant
+        onlyRole(ADMIN_ROLE)
+        onlyState(CorporateBond.State.MATURED)
+    {
+        require(redemptionRate == 0, "Bond: already repaid");
+        uint256 rate = proposedEmergencyRedemptionRate;
+        require(rate > 0, "Bond: no proposal pending");
+        require(block.timestamp >= proposedEmergencyRedemptionTimestamp, "Bond: timelocked");
+        // Fund the settlement separately. Existing coupons and unspent
+        // buyback balances are already owed to their respective owners.
+        uint256 funding = couponEligibleSupply * rate / PRECISION;
+        require(funding > 0, "Bond: zero funding");
+        IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(this), funding);
+        redemptionRate = rate;
+        proposedEmergencyRedemptionRate = 0;
+        proposedEmergencyRedemptionTimestamp = 0;
+        emit EmergencyRedemptionExecuted(rate);
+    }
+
+    function cancelEmergencyRedemptionRate() external onlyRole(ADMIN_ROLE) {
+        uint256 cancelled = proposedEmergencyRedemptionRate;
+        require(cancelled > 0, "Bond: no proposal pending");
+        proposedEmergencyRedemptionRate = 0;
+        proposedEmergencyRedemptionTimestamp = 0;
+        emit EmergencyRedemptionCancelled(cancelled);
+    }
+
+    function setName(string calldata newName) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        require(bytes(newName).length > 0, "Bond: empty name");
+        _tokenName = newName;
+        emit IERC3643.UpdatedTokenInformation(_tokenName, _tokenSymbol, decimals(), TOKEN_VERSION, _tokenOnchainID);
+    }
+
+    function setSymbol(string calldata newSymbol) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        require(bytes(newSymbol).length > 0, "Bond: empty symbol");
+        _tokenSymbol = newSymbol;
+        emit IERC3643.UpdatedTokenInformation(_tokenName, _tokenSymbol, decimals(), TOKEN_VERSION, _tokenOnchainID);
+    }
+
+    function setOnchainID(address newOnchainID) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        _tokenOnchainID = newOnchainID;
+        emit IERC3643.UpdatedTokenInformation(_tokenName, _tokenSymbol, decimals(), TOKEN_VERSION, _tokenOnchainID);
+    }
+
+    function setIdentityRegistry(address newIdentityRegistry) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        _setIdentityRegistry(newIdentityRegistry);
+    }
+
+    function setCompliance(address newCompliance) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        _setCompliance(newCompliance);
+    }
+
+    function _setIdentityRegistry(address newIdentityRegistry) internal {
+        require(newIdentityRegistry != address(0), "Bond: zero identity registry");
+        require(newIdentityRegistry.code.length > 0, "Bond: invalid identity registry");
+        _identityRegistry = IIdentityRegistry(newIdentityRegistry);
+        emit IERC3643.IdentityRegistryAdded(newIdentityRegistry);
+    }
+
+    function _setComplianceInitial(address newCompliance) internal {
+        require(newCompliance != address(0), "Bond: zero compliance");
+        _tokenCompliance = ICompliance(newCompliance);
+        emit IERC3643.ComplianceAdded(newCompliance);
+    }
+
+    function _setCompliance(address newCompliance) internal {
+        require(newCompliance != address(0), "Bond: zero compliance");
+        require(
+            ICompliance(newCompliance).isTokenBound(address(this)),
+            "Bond: not bound on new compliance"
+        );
+        if (newCompliance != address(_tokenCompliance) && _tokenCompliance.isTokenBound(address(this))) {
+            _tokenCompliance.unbindToken(address(this));
+        }
+        _tokenCompliance = ICompliance(newCompliance);
+        emit IERC3643.ComplianceAdded(newCompliance);
     }
 }

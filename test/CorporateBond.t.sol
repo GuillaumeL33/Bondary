@@ -109,8 +109,9 @@ contract CorporateBondTest is Test {
         );
         ERC1967Proxy proxy = new ERC1967Proxy(address(impl), initData);
         CorporateBond b = CorporateBond(address(proxy));
-        // Grant AUTHORIZED_SOURCE_ROLE so bond can call feeCollector.notifyFeeReceived()
+        // Mirror the factory wiring for proxies deployed directly in these tests.
         vm.startPrank(admin);
+        compliance.bindToken(address(b));
         feeCollector.grantRole(feeCollector.AUTHORIZED_SOURCE_ROLE(), address(b));
         vm.stopPrank();
         return b;
@@ -156,13 +157,6 @@ contract CorporateBondTest is Test {
 
         // Deploy default COUPON bond
         bond = _deployBond(CorporateBond.PaymentMode.COUPON);
-
-        vm.startPrank(admin);
-        // Whitelist bond contract (compliance check on mint passes for address(0)→bond)
-        compliance.whitelist(address(bond));
-        // Grant bond AUTHORIZED_SOURCE_ROLE so it can call feeCollector.notifyFeeReceived()
-        feeCollector.grantRole(feeCollector.AUTHORIZED_SOURCE_ROLE(), address(bond));
-        vm.stopPrank();
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -204,15 +198,22 @@ contract CorporateBondTest is Test {
         vm.stopPrank();
     }
 
-    function test_Subscribe_ClampToHardCap() public {
-        // Alice tries to subscribe 900 but only 1000 total remain → all assigned
+    function test_Subscribe_RejectsOversubscriptionWithoutPartialFill() public {
         _subscribe(bond, alice, 900);
         // Bob tries 200 but only 100 left
         uint256 cost = 200 * FACE_VALUE;
         usdc.mint(bob, cost);
         vm.startPrank(bob);
         usdc.approve(address(bond), cost);
-        bond.subscribe(200); // clamped to 100
+        vm.expectRevert("Bond: exceeds remaining capacity");
+        bond.subscribe(200);
+        assertEq(bond.totalSubscribed(), 900);
+        assertEq(bond.subscriptions(bob), 0);
+        assertEq(usdc.balanceOf(bob), cost);
+        bond.subscribe(100);
+        assertEq(usdc.balanceOf(bob), 100 * FACE_VALUE);
+        vm.expectRevert("Bond: fully subscribed");
+        bond.subscribe(1);
         vm.stopPrank();
         assertEq(bond.totalSubscribed(), TOTAL_ISSUANCE);
         assertEq(bond.subscriptions(bob), 100);
@@ -532,8 +533,6 @@ contract CorporateBondTest is Test {
 
     function test_BulletRepay_AndRedeem() public {
         CorporateBond bulletBond = _deployBond(CorporateBond.PaymentMode.BULLET);
-        vm.prank(admin);
-        compliance.whitelist(address(bulletBond));
 
         _subscribe(bulletBond, alice, 900);
 
@@ -584,6 +583,23 @@ contract CorporateBondTest is Test {
         bond.signalMaturity();
     }
 
+    // With no quarterly payments, the final coupon covers the entire term.
+    function _repayWithFinalCoupon() internal returns (uint256 netCoupon) {
+        uint256 principal = 900 * FACE_VALUE;
+        uint256 gross = principal * COUPON_RATE_BPS * (maturityDate - subscriptionEnd) / (10_000 * 365 days);
+        assertEq(bond.expectedFinalCouponAmount(), gross);
+        uint256 fee = gross * COUPON_FEE_BPS / 10_000;
+        uint256 feesBefore = usdc.balanceOf(address(feeCollector));
+        usdc.mint(issuer, principal + gross);
+        vm.startPrank(issuer);
+        usdc.approve(address(bond), principal + gross);
+        bond.repayPrincipal();
+        vm.stopPrank();
+        assertEq(usdc.balanceOf(address(feeCollector)) - feesBefore, fee);
+        assertEq(usdc.balanceOf(address(bond)), principal + gross - fee);
+        return gross - fee;
+    }
+
     function test_RepayPrincipal_CouponMode() public {
         _subscribe(bond, alice, 900);
         _activate(bond);
@@ -592,19 +608,14 @@ contract CorporateBondTest is Test {
 
         vm.warp(maturityDate + 1);
 
-        uint256 principal = 900 * FACE_VALUE;
-        usdc.mint(issuer, principal);
-        vm.startPrank(issuer);
-        usdc.approve(address(bond), principal);
-        bond.repayPrincipal();
-        vm.stopPrank();
+        uint256 netCoupon = _repayWithFinalCoupon();
 
         assertEq(uint8(bond.state()), uint8(CorporateBond.State.MATURED));
 
         uint256 balBefore = usdc.balanceOf(alice);
         vm.prank(alice);
         bond.redeemBonds(900);
-        assertEq(usdc.balanceOf(alice) - balBefore, principal);
+        assertEq(usdc.balanceOf(alice) - balBefore, 900 * FACE_VALUE + (netCoupon * 1e18 / 900) * 900 / 1e18);
         assertEq(uint8(bond.state()), uint8(CorporateBond.State.CLOSED));
     }
 
@@ -618,12 +629,7 @@ contract CorporateBondTest is Test {
 
         vm.warp(maturityDate + 1);
 
-        uint256 principal = 900 * FACE_VALUE;
-        usdc.mint(issuer, principal);
-        vm.startPrank(issuer);
-        usdc.approve(address(bond), principal);
-        bond.repayPrincipal();
-        vm.stopPrank();
+        uint256 netCoupon = _repayWithFinalCoupon();
 
         vm.prank(bob);
         bond.claimAllocation();
@@ -631,7 +637,7 @@ contract CorporateBondTest is Test {
         uint256 balBefore = usdc.balanceOf(bob);
         vm.prank(bob);
         bond.redeemBonds(400);
-        assertEq(usdc.balanceOf(bob) - balBefore, 400 * FACE_VALUE);
+        assertEq(usdc.balanceOf(bob) - balBefore, 400 * FACE_VALUE + (netCoupon * 1e18 / 900) * 400 / 1e18);
     }
 
     // ─────────────────────────────────────────────────────────────────────────
@@ -646,12 +652,7 @@ contract CorporateBondTest is Test {
 
         vm.warp(maturityDate + 1);
 
-        uint256 principal = 900 * FACE_VALUE;
-        usdc.mint(issuer, principal);
-        vm.startPrank(issuer);
-        usdc.approve(address(bond), principal);
-        bond.repayPrincipal();
-        vm.stopPrank();
+        _repayWithFinalCoupon();
 
         // Redeem 400 first
         vm.prank(alice);
@@ -748,7 +749,7 @@ contract CorporateBondTest is Test {
         );
         CorporateBond noBuyback = CorporateBond(address(new ERC1967Proxy(address(impl), initData)));
         vm.startPrank(admin);
-        compliance.whitelist(address(noBuyback));
+        compliance.bindToken(address(noBuyback));
         feeCollector.grantRole(feeCollector.AUTHORIZED_SOURCE_ROLE(), address(noBuyback));
         vm.stopPrank();
 
@@ -838,7 +839,7 @@ contract CorporateBondTest is Test {
     function test_ERC3643_WiringAndMetadata() public view {
         assertEq(address(bond.identityRegistry()), address(compliance));
         assertEq(address(bond.compliance()), address(compliance));
-        assertEq(bond.version(), "1.0.0-erc3643");
+        assertEq(bond.version(), "1.1.0-erc3643");
         assertEq(bond.name(), "Bondary Test Bond");
         assertEq(bond.symbol(), "BTB");
     }
@@ -960,5 +961,115 @@ contract CorporateBondTest is Test {
         assertEq(t.totalIssuance, TOTAL_ISSUANCE);
         assertEq(t.softCap,       SOFT_CAP);
         assertEq(t.issuer,        issuer);
+    }
+
+    function test_AgentMintsReserveCapacityAcrossActivation() public {
+        _subscribe(bond, alice, 900);
+        vm.startPrank(admin);
+        vm.expectRevert("Bond: exceeds remaining capacity");
+        bond.mint(bob, 101);
+        bond.mint(bob, 100);
+        vm.stopPrank();
+        assertEq(bond.remainingAgentMintCap(), 0);
+        vm.prank(alice);
+        vm.expectRevert("Bond: fully subscribed");
+        bond.subscribe(1);
+        _activate(bond);
+        assertEq(bond.couponEligibleSupply(), 1_000);
+        assertEq(bond.remainingAgentMintCap(), 0);
+        vm.prank(admin);
+        vm.expectRevert("Bond: exceeds remaining capacity");
+        bond.mint(bob, 1);
+        vm.prank(alice);
+        bond.claimAllocation();
+        assertEq(bond.totalSupply(), bond.couponEligibleSupply());
+    }
+
+    function test_LateActivationDoesNotShortenCouponTerm() public {
+        _subscribe(bond, alice, 900);
+        vm.warp(subscriptionEnd + 10 days);
+        vm.prank(admin);
+        bond.activateBond();
+        assertEq(bond.nextCouponDate(), subscriptionEnd + COUPON_FREQ);
+        vm.startPrank(issuer);
+        usdc.approve(address(bond), type(uint256).max);
+        for (uint256 i; i < 3; ++i) {
+            vm.warp(bond.nextCouponDate());
+            bond.payCoupon();
+        }
+        // The fourth 90-day period would end two days beyond maturity.
+        vm.warp(bond.nextCouponDate());
+        vm.expectRevert("Bond: coupon not due");
+        bond.payCoupon();
+        vm.stopPrank();
+        uint256 interest = 900 * FACE_VALUE * COUPON_RATE_BPS * 88 days / (10_000 * 365 days);
+        assertEq(bond.expectedFinalCouponAmount(), interest);
+    }
+
+    function test_MaturedTransferDoesNotMoveAccruedCoupons() public {
+        _subscribe(bond, alice, 900);
+        _activate(bond);
+        vm.prank(alice);
+        bond.claimAllocation();
+        vm.warp(maturityDate);
+        _repayWithFinalCoupon();
+        uint256 accrued = bond.pendingCoupons(alice);
+        assertGt(accrued, 0);
+        vm.prank(alice);
+        bond.transfer(bob, 900);
+        assertEq(bond.pendingCoupons(bob), 0);
+        assertEq(bond.pendingCoupons(alice), accrued);
+        vm.prank(bob);
+        bond.redeemBonds(900);
+        assertEq(usdc.balanceOf(bob), 900 * FACE_VALUE);
+        vm.prank(alice);
+        bond.claimCoupons();
+        assertEq(usdc.balanceOf(alice), accrued);
+    }
+
+    function test_MaturedRedemptionRespectsComplianceAndFreeze() public {
+        _subscribe(bond, alice, 900);
+        _activate(bond);
+        vm.prank(alice);
+        bond.claimAllocation();
+        vm.warp(maturityDate);
+        _repayWithFinalCoupon();
+        vm.prank(admin);
+        bond.setAddressFrozen(alice, true);
+        vm.prank(alice);
+        vm.expectRevert("Bond: wallet frozen");
+        bond.redeemBonds(1);
+        vm.startPrank(admin);
+        bond.setAddressFrozen(alice, false);
+        compliance.blacklist(alice, "review");
+        vm.stopPrank();
+        vm.prank(alice);
+        vm.expectRevert("Bond: holder not compliant");
+        bond.redeemBonds(1);
+        assertEq(bond.balanceOf(alice), 900);
+    }
+
+    function test_RecoveryPreservesAccruedCouponRights() public {
+        MockIdentity identity = new MockIdentity();
+        identity.setKeyPurpose(bob, 1, true);
+        _subscribe(bond, alice, 900);
+        _activate(bond);
+        vm.prank(alice);
+        bond.claimAllocation();
+        vm.warp(bond.nextCouponDate());
+        vm.startPrank(issuer);
+        usdc.approve(address(bond), bond.expectedCouponAmount());
+        bond.payCoupon();
+        vm.stopPrank();
+        uint256 accrued = bond.pendingCoupons(alice);
+        vm.startPrank(admin);
+        compliance.grantRole(compliance.KYC_OPERATOR_ROLE(), address(bond));
+        bond.recoveryAddress(alice, bob, address(identity));
+        vm.stopPrank();
+        assertEq(bond.pendingCoupons(alice), 0);
+        assertEq(bond.pendingCoupons(bob), accrued);
+        vm.prank(bob);
+        bond.claimCoupons();
+        assertEq(usdc.balanceOf(bob), accrued);
     }
 }

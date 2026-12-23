@@ -172,9 +172,8 @@ contract BondFactory is AccessControl {
         if (offset >= total || limit == 0) {
             return (new address[](0), total);
         }
-        uint256 end = offset + limit;
-        if (end > total) end = total;
-        uint256 count = end - offset;
+        uint256 count = total - offset;
+        if (limit < count) count = limit;
         page = new address[](count);
         for (uint256 i = 0; i < count; i++) {
             page[i] = _allBonds[offset + i];

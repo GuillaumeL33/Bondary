@@ -2,8 +2,8 @@
 
 ## Reporting a vulnerability
 
-Send a private email to `security@brivo.com` (or the canonical security
-contact for the project). Do **not** open a public GitHub issue for security
+Report vulnerabilities privately through the verified Bondary security
+contact. Do **not** open a public GitHub issue for security
 disclosures. Please include:
 
 - A clear description of the vulnerability and its impact.
@@ -57,6 +57,25 @@ External audits planned before mainnet:
   compliance modules (per ERC-3643) are not yet wired.
 
 ---
+
+## Changes after the internal review
+
+- The implementation creates an immutable `BondConfiguration` contract.
+  Only explicit initialization, metadata, registry and emergency-rate
+  entry points delegate to it. Authorization and initialization use proxy
+  storage and the original caller. The proxy has no generic forwarding
+  entry point to this module. Review both runtimes on each upgrade.
+- The admin executing an emergency redemption must fund it via an ERC-20
+  allowance. Only standard, non-rebasing payment tokens with exact transfers
+  are supported. Fee-on-transfer assets are unsuitable for these calculations.
+- The marketplace tracks coupon indices per order. Settlement rounds down
+  to whole payment units per order, so fractional dust may remain in escrow.
+- A bound token can remove its own binding when changing compliance managers.
+  Register it with the replacement first. Older managers that allow admin-only
+  removal require their admin to unbind the token before switching.
+- Existing positions require reconciliation before an upgrade, particularly
+  bonds with pre-activation mints or a schedule anchored to late activation.
+  A new marketplace does not migrate open orders from another deployment.
 
 ## H1 audit fixes — May 2026
 
@@ -166,7 +185,9 @@ additions. H1 added 5 state variables (agent mint window tracking, final
 coupon flag, emergency redemption proposal). The gap was reduced from
 `__gap[50]` to `__gap[45]`.
 
-Future upgrades **must** preserve the storage layout: append new vars
-above `__gap` and shrink the gap by the same number of slots. This is
-enforced by OpenZeppelin's storage layout linter when running
-`forge upgrade`.
+The shared `BondStorage` layout keeps the existing fields in order. The
+coupon remainder mapping uses the first reserved slot, leaving `__gap[44]`.
+Compare `forge inspect CorporateBond storageLayout` and
+`forge inspect BondConfiguration storageLayout` with the deployed layout
+before an upgrade. Only append fields above the gap and shrink it by the
+number of slots consumed.

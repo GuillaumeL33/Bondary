@@ -58,6 +58,8 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
     }
 
     mapping(uint256 => Order) public orders;
+    mapping(uint256 => uint256) private _couponAtListing;
+    event EscrowCouponsPaid(uint256 indexed orderId, address indexed recipient, uint256 amount);
 
     // ─────────────────────────────────────────────────────────────────────────
     //  Events
@@ -139,7 +141,10 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
         require(bondAmount > 0,                       "Marketplace: zero amount");
         require(pricePerBond > 0,                     "Marketplace: zero price");
         CorporateBond cb = CorporateBond(bond);
-        require(cb.state() == CorporateBond.State.ACTIVE, "Marketplace: bond not active");
+        require(
+            cb.state() == CorporateBond.State.ACTIVE && block.timestamp < cb.getTerms().maturityDate,
+            "Marketplace: bond not active"
+        );
         require(
             IERC20(bond).balanceOf(msg.sender) >= bondAmount,
             "Marketplace: insufficient bonds"
@@ -150,6 +155,7 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
         IERC20(bond).safeTransferFrom(msg.sender, address(this), bondAmount);
 
         orderId = _nextOrderId++;
+        _couponAtListing[orderId] = cb.totalCouponPerToken();
         orders[orderId] = Order({
             bond:                  bond,
             seller:                msg.sender,
@@ -173,10 +179,16 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
         Order storage order = orders[orderId];
         require(order.active,                          "Marketplace: order not active");
         require(compliance.isVerified(msg.sender),     "Marketplace: buyer not compliant");
-        require(compliance.isVerified(order.seller),   "Marketplace: seller not compliant");
         require(msg.sender != order.seller,            "Marketplace: self-trade");
 
         CorporateBond cb = CorporateBond(order.bond);
+        // The bond transfer checks the escrow as sender. Recheck the seller
+        // separately in case the registry or freeze status changed since listing.
+        require(
+            compliance.isVerified(order.seller) && cb.identityRegistry().isVerified(order.seller),
+            "Marketplace: seller not compliant"
+        );
+        require(!cb.isFrozen(order.seller), "Marketplace: seller frozen");
         address paymentToken = cb.getTerms().paymentToken;
         require(paymentToken != address(0), "Marketplace: zero payment token");
         address seller = order.seller;
@@ -193,7 +205,7 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
 
         // Pénalité de sortie anticipée si le bond est encore ACTIVE (avant maturité)
         uint256 penaltyFee = 0;
-        if (cb.state() == CorporateBond.State.ACTIVE) {
+        if (block.timestamp < cb.getTerms().maturityDate) {
             penaltyFee = (totalCost * order.penaltyFeeBpsSnapshot) / BPS_DENOMINATOR;
         }
 
@@ -223,6 +235,7 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
         // Transfert des bonds séquestrés → acheteur
         IERC20(bond).safeTransfer(msg.sender, bondAmount);
 
+        _settleCoupons(orderId, seller);
         emit OrderFilled(orderId, msg.sender, bondAmount, totalCost, tradingFee, penaltyFee);
     }
 
@@ -238,8 +251,9 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
             "Marketplace: not authorized"
         );
 
-        IERC20(order.bond).safeTransfer(order.seller, order.bondAmount);
         order.active = false;
+        IERC20(order.bond).safeTransfer(order.seller, order.bondAmount);
+        _settleCoupons(orderId, order.seller);
         emit OrderCancelled(orderId);
     }
 
@@ -274,7 +288,24 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
         order.active = false;
         IERC20(bond).safeTransfer(newRecipient, amount);
 
+        _settleCoupons(orderId, newRecipient);
         emit EscrowedBondsRecovered(orderId, seller, newRecipient, amount);
+    }
+
+    /// @dev The bond checkpoints the escrow before returning/selling the
+    /// tokens. Harvest pooled coupons, but pay only this order's share. Funds
+    /// for concurrent orders remain here until each order closes.
+    function _settleCoupons(uint256 orderId, address recipient) private {
+        Order storage order = orders[orderId];
+        CorporateBond bond = CorporateBond(order.bond);
+        uint256 delta = bond.totalCouponPerToken() - _couponAtListing[orderId];
+        delete _couponAtListing[orderId];
+        if (delta == 0) return;
+        uint256 amount = order.bondAmount * delta / bond.PRECISION();
+        if (amount == 0) return;
+        if (bond.pendingCoupons(address(this)) > 0) bond.claimCoupons();
+        IERC20(bond.getTerms().paymentToken).safeTransfer(recipient, amount);
+        emit EscrowCouponsPaid(orderId, recipient, amount);
     }
 
     function updateFees(uint256 _tradingFeeBps, uint256 _earlyExitPenaltyBps)
