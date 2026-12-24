@@ -5,6 +5,11 @@ import {Script, console2} from "forge-std/Script.sol";
 import {CorporateBond} from "../src/CorporateBond.sol";
 import {BondaryDeployment} from "../src/BondaryDeployment.sol";
 
+interface ISafeAdmin {
+    function getThreshold() external view returns (uint256);
+    function getOwners() external view returns (address[] memory);
+}
+
 /**
  * @title Deploy
  * @notice Deploy the Bondary stack on mainnet networks (Polygon / Ethereum).
@@ -13,7 +18,7 @@ import {BondaryDeployment} from "../src/BondaryDeployment.sol";
  *
  * Required env:
  *   DEPLOYER_PRIVATE_KEY : deployer private key
- *   BONDARY_ADMIN        : Gnosis Safe address (≥2/3 multisig)
+ *   BONDARY_ADMIN        : Gnosis Safe address (3/5 recommended)
  *
  * Deploy CorporateBond first, then construct the stack and hand all
  * administrative roles to the Safe atomically through BondaryDeployment.
@@ -30,6 +35,7 @@ contract Deploy is Script {
         address admin   = vm.envAddress("BONDARY_ADMIN");
         uint256 privKey = vm.envUint("DEPLOYER_PRIVATE_KEY");
 
+        validateAdmin(admin, vm.addr(privKey));
         vm.startBroadcast(privKey);
 
         CorporateBond impl = new CorporateBond();
@@ -47,6 +53,14 @@ contract Deploy is Script {
         );
     }
 
+    // Preflight only. Independently verify the Safe implementation and owners.
+    function validateAdmin(address admin, address deployer) public view {
+        require(admin != deployer && admin.code.length > 0, "Deploy: separate Safe required");
+        uint256 threshold = ISafeAdmin(admin).getThreshold();
+        uint256 owners = ISafeAdmin(admin).getOwners().length;
+        require(threshold >= 2 && threshold <= owners, "Deploy: invalid Safe threshold");
+    }
+
     function _logSummary(
         address admin,
         address cm,
@@ -55,7 +69,7 @@ contract Deploy is Script {
         address factory,
         address marketplace
     ) internal pure {
-        console2.log("\n=== BONDARY V2 DEPLOYMENT SUMMARY ===");
+        console2.log("\n=== BONDARY V3 DEPLOYMENT SUMMARY ===");
         console2.log("Admin (Gnosis Safe)    :", admin);
         console2.log("ComplianceManager      :", cm);
         console2.log("BondaryFeeCollector    :", fc);

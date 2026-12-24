@@ -390,4 +390,104 @@ contract AuditH1Test is Test {
         assertEq(page[0], address(second));
         assertEq(total, 2);
     }
+
+    function _defaulted() internal returns (CorporateBond b) {
+        b = _newBond(CorporateBond.PaymentMode.COUPON);
+        _activate(b);
+        vm.warp(b.getTerms().maturityDate + 31 days);
+        b.signalMaturity();
+        vm.startPrank(admin);
+        b.proposeEmergencyRedemptionRate(600_000 * 1e18);
+        vm.warp(block.timestamp + 8 days);
+        usdc.approve(address(b), 50_000 * FACE_VALUE);
+        b.executeEmergencyRedemptionRate();
+        vm.stopPrank();
+    }
+
+    function testFuzz_RecoveryPartialBurnAndLateInstalments(uint16 raw) public {
+        CorporateBond b = _defaulted();
+        uint256 n = bound(raw, 1, 49_999);
+        vm.prank(alice);
+        b.redeemBonds(n);
+        vm.prank(admin);
+        b.fundRecovery(100_000);
+        vm.startPrank(alice);
+        b.claimRecovery();
+        assertEq(usdc.balanceOf(alice), n * 700_000);
+        vm.expectRevert("Bond: nothing to recover");
+        b.claimRecovery();
+        b.redeemBonds(50_000 - n);
+        vm.stopPrank();
+        assertEq(uint8(b.state()), uint8(CorporateBond.State.CLOSED));
+        vm.startPrank(admin);
+        vm.expectRevert("Bond: exceeds principal");
+        b.fundRecovery(300_001);
+        b.fundRecovery(300_000);
+        vm.stopPrank();
+        vm.prank(alice);
+        b.claimRecovery();
+        assertEq(usdc.balanceOf(alice), 50_000 * FACE_VALUE);
+        assertEq(usdc.balanceOf(address(b)), 0);
+    }
+
+    function test_RecoveryRestrictionsAndEntitlementTransfer() public {
+        CorporateBond b = _defaulted();
+        vm.prank(alice);
+        b.transfer(bob, 100);
+        vm.prank(bob);
+        b.redeemBonds(100);
+        vm.startPrank(admin);
+        b.fundRecovery(200_000);
+        b.setAddressFrozen(bob, true);
+        vm.stopPrank();
+        vm.startPrank(bob);
+        vm.expectRevert("Bond: holder restricted");
+        b.claimRecovery();
+        vm.expectRevert();
+        b.fundRecovery(1);
+        vm.stopPrank();
+        vm.prank(admin);
+        b.setAddressFrozen(bob, false);
+        vm.prank(bob);
+        b.claimRecovery();
+        assertEq(usdc.balanceOf(bob), 80_000_000);
+        vm.prank(alice);
+        vm.expectRevert("Bond: nothing to recover");
+        b.claimRecovery();
+    }
+
+    function test_InvalidDefaultRates() public {
+        CorporateBond b = _newBond(CorporateBond.PaymentMode.COUPON);
+        _activate(b);
+        vm.warp(b.getTerms().maturityDate + 31 days);
+        b.signalMaturity();
+        vm.startPrank(admin);
+        vm.expectRevert("Bond: invalid recovery rate");
+        b.proposeEmergencyRedemptionRate(1);
+        vm.expectRevert("Bond: invalid recovery rate");
+        b.proposeEmergencyRedemptionRate((FACE_VALUE + 1) * 1e18);
+        vm.stopPrank();
+    }
+
+    function test_DefaultClaimSurvivesRecoveryAfterClosure() public {
+        CorporateBond b = _defaulted();
+        vm.prank(alice);
+        b.redeemBonds(50_000);
+        vm.prank(admin);
+        b.fundRecovery(100_000);
+        vm.prank(alice);
+        b.claimRecovery();
+        IdentityStub identity = new IdentityStub(bob);
+        vm.startPrank(admin);
+        compliance.grantRole(compliance.KYC_OPERATOR_ROLE(), address(b));
+        b.recoveryAddress(alice, bob, address(identity));
+        b.fundRecovery(300_000);
+        vm.stopPrank();
+        assertEq(b.redeemedInDefault(alice), 0);
+        assertEq(b.recoveryPaid(bob), 50_000 * 100_000);
+        vm.prank(bob);
+        b.claimRecovery();
+        assertEq(usdc.balanceOf(bob), 50_000 * 300_000);
+        assertEq(usdc.balanceOf(address(b)), 0);
+    }
 }

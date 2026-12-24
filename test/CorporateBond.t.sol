@@ -1072,4 +1072,68 @@ contract CorporateBondTest is Test {
         bond.claimCoupons();
         assertEq(usdc.balanceOf(bob), accrued);
     }
+
+    function testFuzz_RecordDateBeforeLateFunding(uint16 raw) public {
+        uint256 moved = bound(raw, 1, 900);
+        _subscribe(bond, alice, 900);
+        _activate(bond);
+        vm.prank(alice);
+        bond.claimAllocation();
+        vm.warp(maturityDate);
+        vm.prank(alice);
+        bond.transfer(bob, moved);
+        vm.prank(admin);
+        vm.expectRevert("Bond: already matured");
+        bond.burn(bob, 1);
+        uint256 net = _repayWithFinalCoupon();
+        assertEq(bond.pendingCoupons(bob), 0);
+        assertEq(bond.pendingCoupons(alice), (net * 1e18 / 900) * 900 / 1e18);
+        vm.prank(bob);
+        bond.redeemBonds(moved);
+        if (moved < 900) {
+            vm.prank(alice);
+            bond.redeemBonds(900 - moved);
+        }
+        bond.settleCouponRounding(64);
+        if (bond.pendingCoupons(alice) > 0) {
+            vm.prank(alice);
+            bond.claimCoupons();
+        }
+        assertEq(usdc.balanceOf(alice), (900 - moved) * FACE_VALUE + net);
+        assertEq(usdc.balanceOf(address(bond)), 0);
+    }
+
+    function test_RecordDateForcedTransferAndReservedAllocation() public {
+        _subscribe(bond, alice, 800);
+        _subscribe(bond, bob, 100);
+        _activate(bond);
+        vm.prank(alice);
+        bond.claimAllocation();
+        vm.warp(maturityDate);
+        vm.prank(admin);
+        bond.forcedTransfer(alice, bob, 200);
+        vm.prank(bob);
+        bond.claimAllocation();
+        _repayWithFinalCoupon();
+        assertEq(bond.pendingCoupons(bob), 100 * bond.totalCouponPerToken() / 1e18);
+        assertEq(bond.pendingCoupons(alice), 800 * bond.totalCouponPerToken() / 1e18);
+    }
+
+    function testFuzz_PreissueReconcilesThroughBurnAndActivation(uint16 raw) public {
+        uint256 pre = bound(raw, 1, 199);
+        vm.startPrank(admin);
+        bond.mint(bob, pre + 1);
+        bond.burn(bob, 1);
+        vm.stopPrank();
+        _subscribe(bond, alice, 1000 - pre);
+        vm.prank(admin);
+        bond.activateBond();
+        assertEq(bond.issueDate(), subscriptionEnd);
+        assertEq(bond.nextCouponDate(), subscriptionEnd + COUPON_FREQ);
+        assertEq(bond.couponEligibleSupply(), bond.totalSupply() + bond.subscriptions(alice));
+        vm.prank(alice);
+        bond.claimAllocation();
+        assertEq(bond.couponEligibleSupply(), bond.totalSupply());
+        assertEq(bond.totalSupply(), 1000);
+    }
 }

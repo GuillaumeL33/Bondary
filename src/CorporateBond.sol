@@ -101,7 +101,51 @@ abstract contract BondStorage is
     address[] internal _participants;
     address[] internal _heap;
     uint256 internal _cursor;
-    uint256[38] private __gap;
+    // A nonzero entry stores the maturity balance plus one, including zero holders.
+    mapping(address => uint256) internal _recordDate;
+    address[] internal _recordAccounts;
+    uint256 internal _recordCursor;
+    uint256 public defaultSupply;
+    uint256 public recoveredPerBond;
+    mapping(address => uint256) public redeemedInDefault;
+    mapping(address => uint256) public recoveryPaid;
+    uint256[31] private __gap;
+
+    event RecoveryFunded(uint256 amount, uint256 cumulativePerBond);
+    event RecoveryClaimed(address indexed holder, uint256 amount);
+
+    function _weight(address holder) internal view returns (uint256) {
+        uint256 record = _recordDate[holder];
+        return record == 0 ? balanceOf(holder) : record - 1;
+    }
+
+    function _record(address holder) internal {
+        if (_recordDate[holder] == 0) {
+            _recordDate[holder] = balanceOf(holder) + 1;
+            _recordAccounts.push(holder);
+        }
+    }
+
+    function _accrueCoupon(address account) internal {
+        uint256 checkpoint = _couponCheckpoint[account];
+        if (totalCouponPerToken > checkpoint) {
+            _creditCoupon(account, _weight(account) * (totalCouponPerToken - checkpoint));
+            _couponCheckpoint[account] = totalCouponPerToken;
+        }
+    }
+
+    function _creditCoupon(address account, uint256 scaled) internal {
+        scaled += _couponRemainder[account];
+        if (_trackFractions) {
+            unallocatedCouponUnits -= scaled / PRECISION;
+            if (!_listed[account] && scaled % PRECISION != 0) {
+                _listed[account] = true;
+                _participants.push(account);
+            }
+        }
+        _pendingCoupons[account] += scaled / PRECISION;
+        _couponRemainder[account] = scaled % PRECISION;
+    }
 
     event CouponUnitAssigned(address indexed holder);
 
@@ -231,6 +275,17 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
             if (to   != address(0)) _accrueCoupon(to);
         }
 
+        // Preserve the record date even if the issuer funds the final coupon late.
+        if (value != 0 && block.timestamp >= terms.maturityDate && redemptionRate == 0
+            && terms.paymentMode == PaymentMode.COUPON) {
+            if (from != address(0) && to != address(0) && from != to) {
+                _record(from);
+                _record(to);
+            } else if (from == address(0) && _recordDate[to] != 0) {
+                // Allocation reserved at issue but claimed after the record date.
+                _recordDate[to] += value;
+            }
+        }
         super._update(from, to, value);
 
         if (from == address(0) && to != address(0)) {
@@ -293,7 +348,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         onlyState(State.SUBSCRIPTION)
     {
         require(
-            block.timestamp >= terms.subscriptionEnd || totalSubscribed >= terms.totalIssuance,
+            block.timestamp >= terms.subscriptionEnd || totalSubscribed + totalSupply() == terms.totalIssuance,
             "Bond: subscription still open"
         );
         require(totalSubscribed >= terms.softCap, "Bond: soft cap not reached");
@@ -311,6 +366,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         issueDate            = terms.subscriptionEnd;
         nextCouponDate       = issueDate + terms.couponFrequency;
         couponEligibleSupply = totalSubscribed + totalSupply();
+        require(couponEligibleSupply <= terms.totalIssuance, "Bond: overissued");
 
         _changeState(State.ACTIVE);
         emit BondActivated(totalSubscribed, raised, setupFee);
@@ -383,17 +439,10 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
 
     function settleCouponRounding(uint256) external { _configure(); }
 
-    function claimCoupons() external nonReentrant {
-        require(terms.paymentMode == PaymentMode.COUPON, "Bond: not coupon mode");
-        require(_identityRegistry.isVerified(msg.sender), "Bond: holder not compliant");
-        require(!_frozen[msg.sender], "Bond: wallet frozen");
-        _accrueCoupon(msg.sender);
-        uint256 amount = _pendingCoupons[msg.sender];
-        require(amount > 0, "Bond: nothing to claim");
-        _pendingCoupons[msg.sender] = 0;
-        IERC20(terms.paymentToken).safeTransfer(msg.sender, amount);
-        emit CouponsClaimed(msg.sender, amount);
-    }
+    function claimCoupons() external { _configure(); }
+    function distributeEscrow(address, uint256, uint256) external { _configure(); }
+    function fundRecovery(uint256) external { _configure(); }
+    function claimRecovery() external { _configure(); }
 
     // ------- MATURED ---------------------------------------------------------
 
@@ -463,6 +512,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
 
         uint256 payout = (bondAmount * redemptionRate) / PRECISION;
         _burnBondTokens(msg.sender, bondAmount);
+        if (defaultSupply != 0) redeemedInDefault[msg.sender] += bondAmount;
         payout += _pendingCoupons[msg.sender];
         _pendingCoupons[msg.sender] = 0;
         IERC20(terms.paymentToken).safeTransfer(msg.sender, payout);
@@ -478,29 +528,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
 
     // ------- EARLY BUYBACK ---------------------------------------------------
 
-    function openEarlyBuyback(uint256 totalFunds, uint256 ratePerBond)
-        external
-        nonReentrant
-        onlyRole(ISSUER_ROLE)
-        onlyState(State.ACTIVE)
-    {
-        require(terms.earlyBuybackEnabled,  "Bond: buyback not enabled");
-        require(totalFunds > 0,             "Bond: zero funds");
-        require(ratePerBond > 0,            "Bond: zero rate");
-        require(ratePerBond <= type(uint256).max / PRECISION, "Bond: rate too high");
-        require(block.timestamp < terms.maturityDate, "Bond: already matured");
-
-        IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(this), totalFunds);
-        if (earlyBuybackPool > 0) {
-            require(
-                ratePerBond * PRECISION == earlyBuybackRate,
-                "Bond: cannot change rate while pool active"
-            );
-        }
-        earlyBuybackPool += totalFunds;
-        earlyBuybackRate  = ratePerBond * PRECISION;
-        emit EarlyBuybackOpened(totalFunds, ratePerBond);
-    }
+    function openEarlyBuyback(uint256, uint256) external { _configure(); }
 
     function redeemEarly(uint256 bondAmount) external nonReentrant onlyState(State.ACTIVE) {
         require(block.timestamp < terms.maturityDate, "Bond: already matured");
@@ -517,40 +545,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         emit EarlyBuybackRedeemed(msg.sender, bondAmount, payout);
     }
 
-    function withdrawEarlyBuybackPool() external nonReentrant onlyRole(ISSUER_ROLE) {
-        require(
-            state == State.MATURED || state == State.CLOSED || state == State.FAILED,
-            "Bond: buyback pool still active"
-        );
-        uint256 remaining = earlyBuybackPool;
-        require(remaining > 0, "Bond: empty buyback pool");
-        earlyBuybackPool = 0;
-        IERC20(terms.paymentToken).safeTransfer(terms.issuer, remaining);
-        emit EarlyBuybackPoolWithdrawn(remaining);
-    }
-
-    // ------- INTERNAL --------------------------------------------------------
-
-    function _accrueCoupon(address account) internal {
-        uint256 checkpoint = _couponCheckpoint[account];
-        if (totalCouponPerToken > checkpoint) {
-            _creditCoupon(account, balanceOf(account) * (totalCouponPerToken - checkpoint));
-            _couponCheckpoint[account] = totalCouponPerToken;
-        }
-    }
-
-    function _creditCoupon(address account, uint256 scaled) private {
-        scaled += _couponRemainder[account];
-        if (_trackFractions) {
-            unallocatedCouponUnits -= scaled / PRECISION;
-            if (!_listed[account] && scaled % PRECISION != 0) {
-                _listed[account] = true;
-                _participants.push(account);
-            }
-        }
-        _pendingCoupons[account] += scaled / PRECISION;
-        _couponRemainder[account] = scaled % PRECISION;
-    }
+    function withdrawEarlyBuybackPool() external { _configure(); }
 
     // ------- VIEWS -----------------------------------------------------------
 
@@ -579,7 +574,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
     }
 
     function pendingCoupons(address account) external view returns (uint256) {
-        uint256 scaled = balanceOf(account) * (totalCouponPerToken - _couponCheckpoint[account]);
+        uint256 scaled = _weight(account) * (totalCouponPerToken - _couponCheckpoint[account]);
         return _pendingCoupons[account] + (scaled + _couponRemainder[account]) / PRECISION;
     }
 
@@ -658,6 +653,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
 
     function burn(address userAddress, uint256 amount) public override onlyRole(AGENT_ROLE) {
         require(redemptionRate == 0, "Bond: already repaid");
+        require(block.timestamp < terms.maturityDate, "Bond: already matured");
         _agentBurnBondTokens(userAddress, amount);
     }
 
@@ -667,7 +663,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         onlyRole(AGENT_ROLE)
         returns (bool)
     {
-        require(balanceOf(lostWallet) > 0, "Bond: no tokens to recover");
+        require(balanceOf(lostWallet) > 0 || redeemedInDefault[lostWallet] > 0, "Bond: no tokens to recover");
         require(newWallet != address(0) && newWallet != lostWallet, "Bond: invalid recovery wallet");
 
         IIdentity recoveredIdentity = IIdentity(investorOnchainID);
@@ -697,13 +693,30 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         uint256 frozenAmount = _frozenTokens[lostWallet];
         bool wasFrozen = _frozen[lostWallet];
 
-        _forceTransferTokens(lostWallet, newWallet, recoveredBalance);
+        if (recoveredBalance > 0) {
+            _forceTransferTokens(lostWallet, newWallet, recoveredBalance);
+        } else {
+            // A redeemed default claim can outlive its tokens. Never mutate
+            // the fraction ranking while the settlement heap is being built.
+            require(state != State.CLOSED || unallocatedCouponUnits == 0, "Bond: settle coupons first");
+            _accrueCoupon(lostWallet);
+            _accrueCoupon(newWallet);
+        }
 
         // The transfer crystallized old coupons. Move those rights before the
         // old identity is removed, including fractions of a payment unit.
+        if (_recordDate[lostWallet] != 0 && redemptionRate == 0) {
+            _record(newWallet);
+            _recordDate[newWallet] += _recordDate[lostWallet] - 1;
+            _recordDate[lostWallet] = 1;
+        }
+        redeemedInDefault[newWallet] += redeemedInDefault[lostWallet];
+        recoveryPaid[newWallet] += recoveryPaid[lostWallet];
+        delete redeemedInDefault[lostWallet];
+        delete recoveryPaid[lostWallet];
         _pendingCoupons[newWallet] += _pendingCoupons[lostWallet];
         delete _pendingCoupons[lostWallet];
-        _creditCoupon(newWallet, _couponRemainder[lostWallet]);
+        if (state != State.CLOSED) _creditCoupon(newWallet, _couponRemainder[lostWallet]);
         delete _couponRemainder[lostWallet];
 
         if (frozenAmount > 0) {
@@ -790,22 +803,8 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
     function pause() external override onlyRole(AGENT_ROLE) { _pause(); }
     function unpause() external override onlyRole(AGENT_ROLE) { _unpause(); }
 
-    function proposeUpgrade(address newImplementation) external onlyRole(DEFAULT_ADMIN_ROLE) {
-        require(pendingUpgradeImpl == address(0), "Bond: upgrade already pending");
-        require(newImplementation != address(0), "Bond: zero implementation");
-        require(newImplementation.code.length > 0, "Bond: implementation not contract");
-        pendingUpgradeImpl = newImplementation;
-        pendingUpgradeTimestamp = block.timestamp + UPGRADE_DELAY;
-        emit UpgradeProposed(newImplementation, pendingUpgradeTimestamp);
-    }
-
-    function cancelUpgrade() external onlyRole(DEFAULT_ADMIN_ROLE) {
-        address oldPending = pendingUpgradeImpl;
-        require(oldPending != address(0), "Bond: no upgrade pending");
-        pendingUpgradeImpl = address(0);
-        pendingUpgradeTimestamp = 0;
-        emit UpgradeCancelled(oldPending);
-    }
+    function proposeUpgrade(address) external { _configure(); }
+    function cancelUpgrade() external { _configure(); }
 
     function _freezePartialTokens(address userAddress, uint256 amount) internal {
         require(userAddress != address(0), "Bond: zero user");
@@ -875,17 +874,147 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
 /// initialization. Authorization and initializer checks run here with the
 /// original caller, before any changes to the proxy.
 contract BondConfiguration is BondStorage {
+    using SafeERC20 for IERC20;
+
+    function proposeUpgrade(address newImplementation) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        require(pendingUpgradeImpl == address(0), "Bond: upgrade already pending");
+        require(newImplementation != address(0), "Bond: zero implementation");
+        require(newImplementation.code.length > 0, "Bond: implementation not contract");
+        pendingUpgradeImpl = newImplementation;
+        pendingUpgradeTimestamp = block.timestamp + UPGRADE_DELAY;
+        emit UpgradeProposed(newImplementation, pendingUpgradeTimestamp);
+    }
+
+    function cancelUpgrade() external onlyRole(DEFAULT_ADMIN_ROLE) {
+        address oldPending = pendingUpgradeImpl;
+        require(oldPending != address(0), "Bond: no upgrade pending");
+        pendingUpgradeImpl = address(0);
+        pendingUpgradeTimestamp = 0;
+        emit UpgradeCancelled(oldPending);
+    }
+
+    function openEarlyBuyback(uint256 totalFunds, uint256 ratePerBond)
+        external
+        nonReentrant
+        onlyRole(ISSUER_ROLE)
+        onlyState(CorporateBond.State.ACTIVE)
+    {
+        require(terms.earlyBuybackEnabled,  "Bond: buyback not enabled");
+        require(totalFunds > 0,             "Bond: zero funds");
+        require(ratePerBond > 0,            "Bond: zero rate");
+        require(ratePerBond <= type(uint256).max / PRECISION, "Bond: rate too high");
+        require(block.timestamp < terms.maturityDate, "Bond: already matured");
+
+        IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(this), totalFunds);
+        if (earlyBuybackPool > 0) {
+            require(
+                ratePerBond * PRECISION == earlyBuybackRate,
+                "Bond: cannot change rate while pool active"
+            );
+        }
+        earlyBuybackPool += totalFunds;
+        earlyBuybackRate  = ratePerBond * PRECISION;
+        emit EarlyBuybackOpened(totalFunds, ratePerBond);
+    }
+
+    function withdrawEarlyBuybackPool() external nonReentrant onlyRole(ISSUER_ROLE) {
+        require(
+            state == CorporateBond.State.MATURED || state == CorporateBond.State.CLOSED || state == CorporateBond.State.FAILED,
+            "Bond: buyback pool still active"
+        );
+        uint256 remaining = earlyBuybackPool;
+        require(remaining > 0, "Bond: empty buyback pool");
+        earlyBuybackPool = 0;
+        IERC20(terms.paymentToken).safeTransfer(terms.issuer, remaining);
+        emit EarlyBuybackPoolWithdrawn(remaining);
+    }
+
+    function claimCoupons() external nonReentrant {
+        require(terms.paymentMode == CorporateBond.PaymentMode.COUPON, "Bond: not coupon mode");
+        require(_identityRegistry.isVerified(msg.sender), "Bond: holder not compliant");
+        require(!_frozen[msg.sender], "Bond: wallet frozen");
+        _accrueCoupon(msg.sender);
+        uint256 amount = _pendingCoupons[msg.sender];
+        require(amount > 0, "Bond: nothing to claim");
+        _pendingCoupons[msg.sender] = 0;
+        IERC20(terms.paymentToken).safeTransfer(msg.sender, amount);
+        emit CouponsClaimed(msg.sender, amount);
+    }
+
+    /// Debit only the calling escrow's own indexed entitlement. Pay whole units
+    /// immediately and merge fractions into the beneficiary's coupon account.
+    function distributeEscrow(address recipient, uint256 scaled, uint256 released)
+        external nonReentrant
+    {
+        require(feeCollector.hasRole(feeCollector.AUTHORIZED_SOURCE_ROLE(), msg.sender), "Bond: not escrow");
+        require(_identityRegistry.isVerified(recipient) && !_frozen[recipient], "Bond: invalid recipient");
+        require(state != CorporateBond.State.CLOSED, "Bond: closed");
+        _accrueCoupon(msg.sender);
+        _accrueCoupon(recipient);
+        if (released != 0 && _recordDate[msg.sender] != 0 && redemptionRate == 0) {
+            require(_recordDate[msg.sender] > released, "Bond: invalid release");
+            _record(recipient);
+            _recordDate[msg.sender] -= released;
+            _recordDate[recipient] += released;
+        }
+        uint256 whole = scaled / PRECISION;
+        uint256 fraction = scaled % PRECISION;
+        if (_couponRemainder[msg.sender] < fraction) {
+            --_pendingCoupons[msg.sender];
+            if (_trackFractions) ++unallocatedCouponUnits;
+            _couponRemainder[msg.sender] += PRECISION;
+        }
+        _couponRemainder[msg.sender] -= fraction;
+        _pendingCoupons[msg.sender] -= whole;
+        if (fraction != 0) _creditCoupon(recipient, fraction);
+        if (whole != 0) IERC20(terms.paymentToken).safeTransfer(recipient, whole);
+    }
+
+    function _provision(uint256 amount) private {
+        IERC20 token = IERC20(terms.paymentToken);
+        uint256 beforeBalance = token.balanceOf(address(this));
+        token.safeTransferFrom(msg.sender, address(this), amount);
+        require(token.balanceOf(address(this)) == beforeBalance + amount, "Bond: short deposit");
+    }
+
+    /// Payment-token base units per original bond. Allow later instalments
+    /// even after all securities have been burned.
+    function fundRecovery(uint256 perBond) external onlyRole(ADMIN_ROLE) nonReentrant {
+        require(defaultSupply != 0 && perBond != 0, "Bond: no recovery");
+        uint256 cumulative = recoveredPerBond + perBond;
+        require(cumulative <= terms.faceValue - redemptionRate / PRECISION, "Bond: exceeds principal");
+        uint256 amount = defaultSupply * perBond;
+        _provision(amount);
+        recoveredPerBond = cumulative;
+        emit RecoveryFunded(amount, cumulative);
+    }
+
+    function claimRecovery() external nonReentrant {
+        require(_identityRegistry.isVerified(msg.sender) && !_frozen[msg.sender], "Bond: holder restricted");
+        uint256 entitlement = redeemedInDefault[msg.sender] * recoveredPerBond;
+        uint256 amount = entitlement - recoveryPaid[msg.sender];
+        require(amount != 0, "Bond: nothing to recover");
+        recoveryPaid[msg.sender] = entitlement;
+        IERC20(terms.paymentToken).safeTransfer(msg.sender, amount);
+        emit RecoveryClaimed(msg.sender, amount);
+    }
+
     function _higher(address x, address y) private view returns (bool) {
         uint256 a = _couponRemainder[x];
         uint256 b = _couponRemainder[y];
         return a > b || (a == b && x < y);
     }
 
-    /// After the final burn every holder's whole units have been credited.
+    /// After the final burn first credit whole units for record-date holders.
     /// Rank fractions once, then award one unit per winner via claimCoupons.
     function settleCouponRounding(uint256 steps) external onlyState(CorporateBond.State.CLOSED) {
         require(steps > 0 && steps <= 64, "Bond: invalid steps");
         for (uint256 i; i < steps && unallocatedCouponUnits != 0; ++i) {
+            // Former holders may never redeem. Reserve their whole coupons first.
+            if (_recordCursor < _recordAccounts.length) {
+                _accrueCoupon(_recordAccounts[_recordCursor++]);
+                continue;
+            }
             if (_cursor < _participants.length) {
                 address account = _participants[_cursor++];
                 if (_couponRemainder[account] == 0) continue;
@@ -919,8 +1048,6 @@ contract BondConfiguration is BondStorage {
             }
         }
     }
-
-    using SafeERC20 for IERC20;
 
     function initialize(
         string  memory _name,
@@ -1012,6 +1139,7 @@ contract BondConfiguration is BondStorage {
     {
         require(redemptionRate == 0, "Bond: already repaid");
         require(rate > 0, "Bond: zero rate");
+        _validateEmergencyRate(rate);
         require(
             block.timestamp >= terms.maturityDate + EMERGENCY_GRACE_PERIOD,
             "Bond: grace period not expired"
@@ -1020,6 +1148,10 @@ contract BondConfiguration is BondStorage {
         proposedEmergencyRedemptionRate = rate;
         proposedEmergencyRedemptionTimestamp = block.timestamp + EMERGENCY_REDEMPTION_DELAY;
         emit EmergencyRedemptionProposed(rate, proposedEmergencyRedemptionTimestamp);
+    }
+
+    function _validateEmergencyRate(uint256 rate) private view {
+        require(rate % PRECISION == 0 && rate / PRECISION <= terms.faceValue, "Bond: invalid recovery rate");
     }
 
     function executeEmergencyRedemptionRate()
@@ -1034,9 +1166,11 @@ contract BondConfiguration is BondStorage {
         require(block.timestamp >= proposedEmergencyRedemptionTimestamp, "Bond: timelocked");
         // Fund the settlement separately. Existing coupons and unspent
         // buyback balances are already owed to their respective owners.
-        uint256 funding = couponEligibleSupply * rate / PRECISION;
+        _validateEmergencyRate(rate);
+        uint256 funding = couponEligibleSupply * (rate / PRECISION);
         require(funding > 0, "Bond: zero funding");
-        IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(this), funding);
+        _provision(funding);
+        defaultSupply = couponEligibleSupply;
         redemptionRate = rate;
         proposedEmergencyRedemptionRate = 0;
         proposedEmergencyRedemptionTimestamp = 0;

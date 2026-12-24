@@ -73,6 +73,8 @@ The scripts broadcast a standalone implementation and then a
 registry, fee collector, factory and marketplace, grants operational roles
 and renounces its own roles. The signing wallet can differ from the Safe.
 Only the Sepolia script whitelists the admin for demonstration purposes.
+The production script requires a distinct contract admin with a Safe-compatible
+owner list and threshold of at least two. A 3-of-5 Safe is recommended.
 
 ### Sepolia testnet (recommended for dapp integration)
 
@@ -156,6 +158,44 @@ Whoever holds the admin keys must, after deploy:
   `1e18`. Before execution, the executing admin must approve the proxy for
   `couponEligibleSupply * rate / 1e18` payment units. The proxy collects
   these funds separately from coupon and buyback balances.
+
+### V3 operator notes
+
+- **B-002 / B-003** — The contractual issue date anchors all coupons. For COUPON
+  bonds, a transfer at or after maturity preserves the prior holder's units
+  for subsequent late coupon funding. A verified identity recovery moves
+  those rights to the replacement wallet. Before maturity, coupons accrue
+  when funded. Unfunded interest is not a withdrawable balance.
+- **B-004** — At activation, eligible supply equals pre-issued outstanding
+  units plus reserved subscriptions. Only paid subscriptions count towards
+  the soft cap. After activation, eligible supply includes unclaimed units.
+  Agent burns stop at maturity.
+- **B-006** — A seller may call `claimOrderCoupons(orderId)` while listed.
+  Filling, cancelling or recovering an order settles the remaining index delta.
+  Whole units transfer immediately. Fractions combine with the beneficiary's
+  other coupon rights. After closure use `settleCouponRounding(64)` in batches
+  before final claims. See [settlement tests](test/CouponSettlement.md).
+- **B-007** — The deployment helper temporarily holds bootstrap roles.
+  Verify the final Safe and role assignments before accepting subscriptions.
+- **B-009** — Emergency settlement covers principal. The initial rate must
+  be a whole number of payment-token base units per bond scaled by 1e18,
+  up to face value. Execution checks the exact new deposit. Subsequent
+  `fundRecovery(perBond)` calls take **unscaled base units per bond**.
+  The executing admin must approve `defaultSupply * perBond` for each call.
+  For a 1 USDC face value with six decimals, use an initial rate of
+  `600000 * 1e18`, then two instalments of `200000` for full recovery.
+  Holders redeem their bonds first. Each can then call `claimRecovery()`
+  for `redeemedInDefault[holder] * recoveredPerBond - recoveryPaid[holder]`.
+  CLOSED ends token circulation. It does not extinguish outstanding claims.
+  Funded coupons remain separate. Unpaid interest and legal write-offs
+  require handling under the issue terms.
+
+### Upgrade boundaries
+
+These changes target new issuances and the matching V3 marketplace. Storage
+compatibility does not reconstruct historical balances, prior default claims
+or missing coupons. Reconcile any live issuance before an upgrade. Close or
+migrate old orders separately. Publishing the source does not upgrade proxies.
 
 ## Security model
 

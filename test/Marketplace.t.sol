@@ -577,4 +577,58 @@ contract MarketplaceTest is Test {
         vm.stopPrank();
         assertEq(usdc.balanceOf(alice), cost - cost * TRADING_FEE_BPS / 10_000);
     }
+
+    function test_ClaimWhileListedAndNoDoublePayment() public {
+        uint256 id = _list(alice, 17);
+        _coupon();
+        vm.prank(bob);
+        vm.expectRevert("Marketplace: not active seller");
+        marketplace.claimOrderCoupons(id);
+        vm.startPrank(alice);
+        marketplace.claimOrderCoupons(id);
+        assertTrue(marketplace.getOrder(id).active);
+        uint256 paid = usdc.balanceOf(alice);
+        assertEq(paid, 17 * bond.totalCouponPerToken() / 1e18);
+        marketplace.claimOrderCoupons(id);
+        marketplace.cancelOrder(id);
+        vm.stopPrank();
+        assertEq(usdc.balanceOf(alice), paid);
+        assertEq(bond.pendingCoupons(alice) + paid, 500 * bond.totalCouponPerToken() / 1e18);
+        assertEq(usdc.balanceOf(address(marketplace)), 0);
+    }
+
+    function testFuzz_SplitOrdersPreserveFractions(uint16 raw) public {
+        uint256 n = bound(raw, 1, 499);
+        uint256 first = _list(alice, n);
+        uint256 second = _list(alice, 500 - n);
+        _coupon();
+        vm.startPrank(alice);
+        marketplace.cancelOrder(second);
+        marketplace.cancelOrder(first);
+        vm.stopPrank();
+        assertEq(bond.pendingCoupons(alice) + usdc.balanceOf(alice), 500 * bond.totalCouponPerToken() / 1e18);
+        assertEq(bond.pendingCoupons(address(marketplace)), 0);
+        assertEq(usdc.balanceOf(address(marketplace)), 0);
+    }
+
+    function test_LateCouponBelongsToListedSeller() public {
+        uint256 id = _list(alice, 100);
+        vm.warp(maturityDate);
+        usdc.mint(charlie, 100 * FACE_VALUE);
+        vm.startPrank(charlie);
+        usdc.approve(address(marketplace), 100 * FACE_VALUE);
+        marketplace.fillOrder(id);
+        vm.stopPrank();
+        _couponAtMaturity();
+        assertEq(bond.pendingCoupons(charlie), 0);
+        assertEq(bond.pendingCoupons(address(marketplace)), 0);
+        assertEq(bond.pendingCoupons(alice), 500 * bond.totalCouponPerToken() / 1e18);
+    }
+
+    function _couponAtMaturity() private {
+        vm.startPrank(issuer);
+        usdc.approve(address(bond), bond.expectedCouponAmount());
+        bond.payCoupon();
+        vm.stopPrank();
+    }
 }

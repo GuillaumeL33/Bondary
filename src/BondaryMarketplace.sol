@@ -292,20 +292,24 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
         emit EscrowedBondsRecovered(orderId, seller, newRecipient, amount);
     }
 
-    /// @dev The bond checkpoints the escrow before returning/selling the
-    /// tokens. Harvest pooled coupons, but pay only this order's share. Funds
-    /// for concurrent orders remain here until each order closes.
+    /// Collect funded coupons without cancelling the listing. Only the
+    /// order owner may advance its checkpoint while the escrow remains open.
+    function claimOrderCoupons(uint256 orderId) external nonReentrant whenNotPaused {
+        Order storage order = orders[orderId];
+        require(order.active && order.seller == msg.sender, "Marketplace: not active seller");
+        _settleCoupons(orderId, msg.sender);
+    }
+
     function _settleCoupons(uint256 orderId, address recipient) private {
         Order storage order = orders[orderId];
         CorporateBond bond = CorporateBond(order.bond);
-        uint256 delta = bond.totalCouponPerToken() - _couponAtListing[orderId];
-        delete _couponAtListing[orderId];
-        if (delta == 0) return;
-        uint256 amount = order.bondAmount * delta / bond.PRECISION();
-        if (amount == 0) return;
-        if (bond.pendingCoupons(address(this)) > 0) bond.claimCoupons();
-        IERC20(bond.getTerms().paymentToken).safeTransfer(recipient, amount);
-        emit EscrowCouponsPaid(orderId, recipient, amount);
+        uint256 index = bond.totalCouponPerToken();
+        uint256 scaled = order.bondAmount * (index - _couponAtListing[orderId]);
+        if (order.active) _couponAtListing[orderId] = index;
+        else delete _couponAtListing[orderId];
+        if (scaled == 0 && (order.active || block.timestamp < bond.getTerms().maturityDate)) return;
+        bond.distributeEscrow(recipient, scaled, order.active ? 0 : order.bondAmount);
+        emit EscrowCouponsPaid(orderId, recipient, scaled / bond.PRECISION());
     }
 
     function updateFees(uint256 _tradingFeeBps, uint256 _earlyExitPenaltyBps)

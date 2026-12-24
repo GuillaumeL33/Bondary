@@ -31,7 +31,7 @@ boundaries are:
 | Compliance admin (`COMPLIANCE_ADMIN_ROLE`) | Trusted multisig | Bind/unbind tokens, blacklist accounts | Cannot move funds |
 
 The default deployment grants `ADMIN_ROLE`, `AGENT_ROLE` and
-`COMPLIANCE_ADMIN_ROLE` to the same Gnosis Safe (≥2/3). Production
+`COMPLIANCE_ADMIN_ROLE` to the same Safe (3 of 5 recommended). Production
 deployments should split these into distinct multisigs.
 
 ## Audits
@@ -61,15 +61,20 @@ External audits planned before mainnet:
 ## Changes after the internal review
 
 - The implementation creates an immutable `BondConfiguration` contract.
-  Only explicit initialization, metadata, registry and emergency-rate
-  entry points delegate to it. Authorization and initialization use proxy
+  Explicit entry points for initialization, metadata, registries, upgrades,
+  coupon settlement, buyback funding and emergency recovery delegate to it. Authorization and initialization use proxy
   storage and the original caller. The proxy has no generic forwarding
   entry point to this module. Review both runtimes on each upgrade.
 - The admin executing an emergency redemption must fund it via an ERC-20
   allowance. Only standard, non-rebasing payment tokens with exact transfers
   are supported. Fee-on-transfer assets are unsuitable for these calculations.
-- The marketplace tracks coupon indices per order. Settlement rounds down
-  to whole payment units per order, so fractional dust may remain in escrow.
+- The marketplace tracks coupon indices per order. Only a source authorized
+  by the fee collector can redistribute its own accrued escrow entitlement.
+  The bond pays the whole part and records the recipient's fractional part.
+  Keep the marketplace verified and authorized while any orders remain open.
+- The production deploy script checks the reported threshold and owner count.
+  Verify the Safe bytecode, owners, modules, guards and signing policy out of
+  band. Passing the interface checks alone does not authenticate a Safe.
 - A bound token can remove its own binding when changing compliance managers.
   Register it with the replacement first. Older managers that allow admin-only
   removal require their admin to unbind the token before switching.
@@ -186,7 +191,11 @@ coupon flag, emergency redemption proposal). The gap was reduced from
 `__gap[50]` to `__gap[45]`.
 
 The shared `BondStorage` layout keeps the existing fields in order. The
-coupon remainder mapping uses the first reserved slot, leaving `__gap[44]`.
+V2 coupon accounting uses slots 45–51, leaving `__gap[38]`. V3 uses
+slots 52–54 for the maturity record and slots 55–58 for recoveries.
+The remaining `__gap[31]` occupies slots 59–89. Existing issues that lack
+complete funding and fractional accounting history cannot enable rounding
+retroactively. A pre-existing default does not populate the V3 supply snapshot.
 Compare `forge inspect CorporateBond storageLayout` and
 `forge inspect BondConfiguration storageLayout` with the deployed layout
 before an upgrade. Only append fields above the gap and shrink it by the
