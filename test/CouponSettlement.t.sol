@@ -4,6 +4,7 @@ pragma solidity 0.8.24;
 import {Test} from "forge-std/Test.sol";
 import {CorporateBond} from "../src/CorporateBond.sol";
 import {BondaryDeployment} from "../src/BondaryDeployment.sol";
+import {BondFactory} from "../src/BondFactory.sol";
 import {MockUSDC} from "../src/mocks/MockUSDC.sol";
 
 contract CouponSettlementTest is Test {
@@ -23,7 +24,21 @@ contract CouponSettlementTest is Test {
         stack = BondaryDeployment(deployCode("BondaryDeployment.sol:BondaryDeployment", abi.encode(address(this), impl, true)));
         stack.compliance().whitelist(issuer);
         usd = new MockUSDC();
+        stack.factory().setPaymentTokenAllowed(address(usd), true);
         close = block.timestamp + 30 minutes;
+    }
+
+    function test_paymentAssetAuthorizationOnlyAffectsNewIssues() public {
+        issue(100, 1 days);
+        stack.factory().setPaymentTokenAllowed(address(usd), false);
+        subscribe(alice, 10);
+        vm.prank(alice);
+        bond.cancelSubscription();
+        assertEq(usd.balanceOf(alice), 10 * UNIT);
+        CorporateBond.BondTerms memory terms = bond.getTerms();
+        BondFactory factory = stack.factory();
+        vm.expectRevert("BondFactory: payment token not allowed");
+        factory.createBond("Blocked", "NO", terms, 0, 0, address(this));
     }
 
     function issue(uint256 size, uint256 interval) internal {

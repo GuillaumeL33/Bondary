@@ -81,6 +81,7 @@ contract Deploy is Script {
         console2.log("1. Grant KYC_OPERATOR_ROLE to your KYC backend wallet");
         console2.log("2. Grant BOND_CREATOR_ROLE to your ops wallet (or Gnosis Safe)");
         console2.log("3. Connect KYC provider (Fractal/Synaps) to KYC operator wallet");
-        console2.log("4. For each new bond: call factory.createBond(name, symbol, terms, ...)");
+        console2.log("4. Admin: call factory.setPaymentTokenAllowed(token, true) for each reviewed asset");
+        console2.log("5. For each new bond: call factory.createBond(name, symbol, terms, ...)");
     }
 }

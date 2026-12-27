@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 import {Test, console2} from "forge-std/Test.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
-import {CorporateBond} from "../src/CorporateBond.sol";
+import {CorporateBond, BondStorage} from "../src/CorporateBond.sol";
 import {ComplianceManager} from "../src/ComplianceManager.sol";
 import {BondaryFeeCollector} from "../src/BondaryFeeCollector.sol";
 import {IIdentity} from "../src/interfaces/IERC3643.sol";
@@ -912,6 +912,193 @@ contract CorporateBondTest is Test {
         assertEq(bond.balanceOf(bob), 0);
     }
 
+    function _recover(address lost, address destination) internal {
+        MockIdentity identity = new MockIdentity();
+        identity.setKeyPurpose(destination, 1, true);
+        vm.startPrank(admin);
+        compliance.grantRole(compliance.KYC_OPERATOR_ROLE(), address(bond));
+        bond.recoveryAddress(lost, destination, address(identity));
+        vm.stopPrank();
+    }
+
+    function _claim(address holder) internal {
+        vm.prank(holder);
+        bond.claimAllocation();
+    }
+
+    function _coupon() internal {
+        vm.warp(bond.nextCouponDate());
+        vm.startPrank(issuer);
+        usdc.approve(address(bond), bond.expectedCouponAmount());
+        bond.payCoupon();
+        vm.stopPrank();
+    }
+
+    function test_recoveryMergesUnclaimedAllocations() public {
+        _subscribe(bond, alice, 600);
+        _subscribe(bond, bob, 300);
+        _activate(bond);
+        _recover(alice, bob);
+        assertEq(bond.paymentDeposited(alice), 0);
+        assertEq(bond.paymentDeposited(bob), 900 * FACE_VALUE);
+        assertEq(bond.totalSubscribed(), 900);
+        vm.prank(alice);
+        vm.expectRevert("Bond: no allocation");
+        bond.claimAllocation();
+        _claim(bob);
+        assertEq(bond.totalSupply(), 900);
+        assertEq(bond.couponEligibleSupply(), 900);
+    }
+
+    function test_recoveryDoesNotRemintClaimedDestination() public {
+        _subscribe(bond, alice, 600);
+        _subscribe(bond, bob, 300);
+        _activate(bond);
+        _claim(bob);
+        _coupon();
+        _recover(alice, bob);
+        assertEq(bond.subscriptions(bob), 600);
+        _claim(bob);
+        assertEq(bond.balanceOf(bob), 900);
+        assertEq(bond.pendingCoupons(bob), 900 * bond.totalCouponPerToken() / bond.PRECISION());
+        vm.prank(bob);
+        vm.expectRevert("Bond: already claimed");
+        bond.claimAllocation();
+    }
+
+    function test_recoveryMovesFailedRefundOnlyOnce() public {
+        _subscribe(bond, alice, 5);
+        vm.warp(subscriptionEnd);
+        vm.prank(admin);
+        bond.failBond();
+        _recover(alice, bob);
+        vm.prank(bob);
+        bond.claimRefund();
+        assertEq(usdc.balanceOf(bob), 5 * FACE_VALUE);
+        vm.prank(alice);
+        vm.expectRevert("Bond: no payment");
+        bond.claimRefund();
+    }
+
+    function test_recoveryAfterSellingAllBonds() public {
+        _subscribe(bond, alice, 900);
+        _activate(bond);
+        _claim(alice);
+        _coupon();
+        vm.prank(alice);
+        bond.transfer(bob, 900);
+        uint256 owed = bond.pendingCoupons(alice);
+        assertGt(owed, 0);
+        _recover(alice, charlie);
+        assertEq(bond.balanceOf(charlie), 0);
+        assertEq(bond.balanceOf(bob), 900);
+        assertEq(bond.pendingCoupons(alice), 0);
+        vm.prank(charlie);
+        bond.claimCoupons();
+        assertEq(usdc.balanceOf(charlie), owed);
+    }
+
+    function test_fullBuybackClosesOnlyAfterRemainingAllocationAndSettles() public {
+        _subscribe(bond, alice, 600);
+        _subscribe(bond, bob, 300);
+        _activate(bond);
+        _claim(alice);
+        _coupon();
+        usdc.mint(issuer, 901 * FACE_VALUE);
+        vm.startPrank(issuer);
+        usdc.approve(address(bond), 901 * FACE_VALUE);
+        bond.openEarlyBuyback(901 * FACE_VALUE, FACE_VALUE);
+        vm.stopPrank();
+        vm.prank(alice);
+        bond.redeemEarly(600);
+        assertEq(bond.totalSupply(), 0);
+        assertEq(uint8(bond.state()), uint8(CorporateBond.State.ACTIVE));
+        _claim(bob);
+        vm.prank(bob);
+        bond.redeemEarly(300);
+        assertEq(uint8(bond.state()), uint8(CorporateBond.State.CLOSED));
+        vm.prank(issuer);
+        bond.withdrawEarlyBuybackPool();
+        bond.settleCouponRounding(64);
+        vm.prank(alice);
+        bond.claimCoupons();
+        vm.prank(bob);
+        bond.claimCoupons();
+        assertEq(usdc.balanceOf(address(bond)), 0);
+    }
+
+    function testFuzz_bulletSplitConservesAllFunds(uint16 raw) public {
+        bond = _deployBond(CorporateBond.PaymentMode.BULLET);
+        _subscribe(bond, alice, 601);
+        _subscribe(bond, bob, 300);
+        _activate(bond);
+        _claim(alice);
+        _claim(bob);
+        vm.warp(maturityDate);
+        uint256 gross = bond.expectedBulletRepayment();
+        usdc.mint(issuer, gross);
+        vm.startPrank(issuer);
+        usdc.approve(address(bond), gross);
+        bond.repayBullet();
+        vm.stopPrank();
+        uint256 funded = usdc.balanceOf(address(bond));
+        uint256 first = bound(raw, 1, 600);
+        vm.startPrank(alice);
+        bond.redeemBonds(first);
+        bond.redeemBonds(601 - first);
+        vm.stopPrank();
+        assertEq(usdc.balanceOf(alice), 601 * bond.redemptionRate() / bond.PRECISION());
+        vm.prank(bob);
+        bond.redeemBonds(300);
+        bond.settleCouponRounding(64);
+        if (bond.pendingCoupons(alice) > 0) {
+            vm.prank(alice);
+            bond.claimCoupons();
+        }
+        if (bond.pendingCoupons(bob) > 0) {
+            vm.prank(bob);
+            bond.claimCoupons();
+        }
+        assertEq(usdc.balanceOf(alice) + usdc.balanceOf(bob), funded);
+        assertEq(usdc.balanceOf(address(bond)), 0);
+        assertEq(bond.unallocatedCouponUnits(), 0);
+    }
+
+    function test_transferFeeCannotCreateUnderfundedSubscription() public {
+        TaxedPayment token = new TaxedPayment();
+        usdc = token;
+        bond = _deployBond(CorporateBond.PaymentMode.COUPON);
+        token.setTax(true);
+        token.mint(alice, FACE_VALUE);
+        vm.startPrank(alice);
+        token.approve(address(bond), FACE_VALUE);
+        vm.expectRevert(BondStorage.InexactPayment.selector);
+        bond.subscribe(1);
+        vm.stopPrank();
+        assertEq(bond.totalSubscribed(), 0);
+        assertEq(token.balanceOf(alice), FACE_VALUE);
+        assertEq(token.balanceOf(address(bond)), 0);
+    }
+
+    function test_taxedRefundRevertsAndPreservesDebt() public {
+        TaxedPayment token = new TaxedPayment();
+        usdc = token;
+        bond = _deployBond(CorporateBond.PaymentMode.COUPON);
+        _subscribe(bond, alice, 1);
+        vm.warp(subscriptionEnd);
+        vm.prank(admin);
+        bond.failBond();
+        token.setTax(true);
+        vm.prank(alice);
+        vm.expectRevert(BondStorage.InexactPayment.selector);
+        bond.claimRefund();
+        assertEq(bond.paymentDeposited(alice), FACE_VALUE);
+        token.setTax(false);
+        vm.prank(alice);
+        bond.claimRefund();
+        assertEq(token.balanceOf(alice), FACE_VALUE);
+    }
+
     function test_ERC3643_RecoveryAddressMovesBalanceAndIdentity() public {
         address newAliceWallet = makeAddr("newAliceWallet");
         MockIdentity identity = new MockIdentity();
@@ -1135,5 +1322,18 @@ contract CorporateBondTest is Test {
         bond.claimAllocation();
         assertEq(bond.couponEligibleSupply(), bond.totalSupply());
         assertEq(bond.totalSupply(), 1000);
+    }
+}
+
+contract TaxedPayment is ERC20Mock {
+    bool private taxed;
+    function setTax(bool enabled) external { taxed = enabled; }
+
+    function _update(address from, address to, uint256 value) internal override {
+        if (taxed && from != address(0) && to != address(0) && value > 0) {
+            super._update(from, address(0), 1);
+            --value;
+        }
+        super._update(from, to, value);
     }
 }

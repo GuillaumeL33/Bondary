@@ -36,3 +36,25 @@ Depuis le dépôt Bondary, exécuter `forge test --match-contract CouponSettleme
 
 Les montants excluent le capital. Le test de volume utilise des boucles dans le banc
 de test local. Le scénario de volume répartit le classement et les attributions sur 36 appels.
+
+## Récupération et clôture des émissions
+
+L’agent appelle `recoveryAddress` avec l’identité habilitée pour la nouvelle
+adresse. Les allocations non réclamées et les dépôts associés migrent ensemble.
+Si le destinataire a déjà réclamé ses titres, seule l’allocation entrante reste
+à réclamer. Le nombre de titres en circulation et le total souscrit restent
+inchangés. Un ancien porteur qui a vendu tous ses titres peut également
+récupérer ses coupons. Après clôture, terminer le classement des fractions
+avant de déplacer une créance sans solde de titres.
+
+Le dernier rachat anticipé clôture l’émission lorsque l’encours, allocations
+restant à réclamer comprises, atteint zéro. L’émetteur peut alors retirer
+la part inutilisée de la réserve avec `withdrawEarlyBuybackPool()`.
+Les coupons déjà financés restent dus aux porteurs.
+
+En mode Bullet, les remboursements partiels cumulent les fractions d’intérêt
+par portefeuille. Le capital est versé lors du remboursement. Après clôture,
+utiliser la même séquence `settleCouponRounding`, puis `claimCoupons` pour
+les compléments. Ce calcul concerne les émissions avec suivi des fractions
+dont le remboursement Bullet est financé avec la nouvelle implémentation.
+Il ne reconstitue pas les reliquats d’un remboursement déjà financé.

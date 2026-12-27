@@ -73,6 +73,7 @@ contract AuditH1Test is Test {
 
         // Roles plumbing (cf Deploy.s.sol)
         feeCollector.grantRole(feeCollector.DEFAULT_ADMIN_ROLE(), address(factory));
+        factory.setPaymentTokenAllowed(address(usdc), true);
         compliance.grantRole(compliance.COMPLIANCE_ADMIN_ROLE(), address(factory));
 
         // Whitelist actors

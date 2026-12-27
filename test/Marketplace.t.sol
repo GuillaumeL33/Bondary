@@ -77,6 +77,7 @@ contract MarketplaceTest is Test {
         compliance.whitelist(bob);
         compliance.whitelist(charlie);
         compliance.whitelist(issuer);
+        factory.setPaymentTokenAllowed(address(usdc), true);
         compliance.grantRole(compliance.COMPLIANCE_ADMIN_ROLE(), address(factory));
         // Grant factory DEFAULT_ADMIN_ROLE on feeCollector so it can auto-grant
         // AUTHORIZED_SOURCE_ROLE to each bond it creates

@@ -36,6 +36,16 @@ contract BondFactory is AccessControl {
     mapping(address => bool) private _officialBonds;
     address[] private _allBonds;
 
+    mapping(address => bool) public paymentTokenAllowed;
+    event PaymentTokenAllowed(address indexed token, bool allowed);
+
+    /// @dev Revoking an asset prevents new issues without blocking existing repayments.
+    function setPaymentTokenAllowed(address token, bool allowed) external onlyRole(DEFAULT_ADMIN_ROLE) {
+        require(!allowed || token.code.length != 0, "BondFactory: invalid payment token");
+        paymentTokenAllowed[token] = allowed;
+        emit PaymentTokenAllowed(token, allowed);
+    }
+
     event BondCreated(
         address indexed bond,
         address indexed issuer,
@@ -83,6 +93,8 @@ contract BondFactory is AccessControl {
     ) external onlyRole(BOND_CREATOR_ROLE) returns (address bondProxy) {
         require(bondAdmin != address(0), "BondFactory: zero bondAdmin");
         require(bondTerms.issuer != address(0), "BondFactory: zero issuer");
+
+        require(paymentTokenAllowed[bondTerms.paymentToken], "BondFactory: payment token not allowed");
 
         bytes memory initData = abi.encodeCall(
             CorporateBond.initialize,

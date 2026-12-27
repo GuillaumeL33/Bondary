@@ -138,7 +138,8 @@ Whoever holds the admin keys must, after deploy:
 1. Grant `KYC_OPERATOR_ROLE` (on `ComplianceManager`) to the KYC backend wallet.
 2. Grant `BOND_CREATOR_ROLE` (on `BondFactory`) to the ops wallet.
 3. Connect the KYC provider (Sumsub / Onfido / Persona) to the operator wallet.
-4. For each new bond: call `factory.createBond(name, symbol, terms, …)`.
+4. The factory admin must call `factory.setPaymentTokenAllowed(token, true)` for each reviewed token address on the target network. Approve only fixed-balance assets with exact transfers. Revocation prevents new issues only. A change in token behavior can still suspend payouts until exact transfers resume. The factory is not a proxy. Existing factories do not gain this policy by upgrading a bond.
+5. For each new bond: call `factory.createBond(name, symbol, terms, …)`.
 
 ## Settlement rules
 

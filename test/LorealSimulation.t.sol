@@ -100,6 +100,7 @@ contract LorealSimulationTest is Test {
 
         // factory needs DEFAULT_ADMIN_ROLE on feeCollector to grant AUTHORIZED_SOURCE_ROLE to new bonds
         vm.startPrank(admin);
+        factory.setPaymentTokenAllowed(address(eurc), true);
         compliance.grantRole(compliance.COMPLIANCE_ADMIN_ROLE(), address(factory));
         feeCollector.grantRole(feeCollector.DEFAULT_ADMIN_ROLE(),        address(factory));
         feeCollector.grantRole(feeCollector.AUTHORIZED_SOURCE_ROLE(),    address(marketplace));

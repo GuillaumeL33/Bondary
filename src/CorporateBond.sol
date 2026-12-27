@@ -114,6 +114,22 @@ abstract contract BondStorage is
     event RecoveryFunded(uint256 amount, uint256 cumulativePerBond);
     event RecoveryClaimed(address indexed holder, uint256 amount);
 
+    using SafeERC20 for IERC20;
+    error InexactPayment();
+
+    // Only fixed-balance, exact-transfer assets are supported. Check both ends
+    // of every transfer, including fees paid directly to the collector.
+    function _payExact(address from, address to, uint256 amount) internal {
+        if (amount == 0) return;
+        IERC20 token = IERC20(terms.paymentToken);
+        uint256 debit = token.balanceOf(from);
+        uint256 credit = token.balanceOf(to);
+        if (from == address(this)) token.safeTransfer(to, amount);
+        else token.safeTransferFrom(from, to, amount);
+        if (token.balanceOf(from) != debit - amount || token.balanceOf(to) != credit + amount)
+            revert InexactPayment();
+    }
+
     function _weight(address holder) internal view returns (uint256) {
         uint256 record = _recordDate[holder];
         return record == 0 ? balanceOf(holder) : record - 1;
@@ -210,7 +226,7 @@ abstract contract BondStorage is
  *  --------------------------------------------------------------------------
  */
 contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
-    using SafeERC20 for IERC20;
+
 
     // -------------------------------------------------------------------------
     //  Types
@@ -299,45 +315,9 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
 
     // ------- SUBSCRIPTION ----------------------------------------------------
 
-    function subscribe(uint256 bondAmount)
-        external
-        nonReentrant
-        whenNotPaused
-        onlyState(State.SUBSCRIPTION)
-    {
-        require(block.timestamp < terms.subscriptionEnd, "Bond: subscription ended");
-        require(_identityRegistry.isVerified(msg.sender), "Bond: not compliant");
-        require(bondAmount > 0,                          "Bond: zero amount");
+    function subscribe(uint256) external { _configure(); }
 
-        uint256 remaining = terms.totalIssuance - totalSubscribed - totalSupply();
-        require(remaining > 0, "Bond: fully subscribed");
-        require(bondAmount <= remaining, "Bond: exceeds remaining capacity");
-
-        uint256 payment = bondAmount * terms.issuancePrice;
-        require(payment >= terms.minInvestment, "Bond: below min investment");
-
-        subscriptions[msg.sender]    += bondAmount;
-        paymentDeposited[msg.sender] += payment;
-        totalSubscribed              += bondAmount;
-        totalPaymentReceived         += payment;
-
-        IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(this), payment);
-        emit Subscribed(msg.sender, bondAmount, payment);
-    }
-
-    function cancelSubscription() external nonReentrant onlyState(State.SUBSCRIPTION) {
-        uint256 bonds   = subscriptions[msg.sender];
-        uint256 payment = paymentDeposited[msg.sender];
-        require(bonds > 0, "Bond: no subscription");
-
-        subscriptions[msg.sender]    = 0;
-        paymentDeposited[msg.sender] = 0;
-        totalSubscribed              -= bonds;
-        totalPaymentReceived         -= payment;
-
-        IERC20(terms.paymentToken).safeTransfer(msg.sender, payment);
-        emit SubscriptionCancelled(msg.sender, bonds, payment);
-    }
+    function cancelSubscription() external { _configure(); }
 
     // ------- ACTIVATION ------------------------------------------------------
 
@@ -358,10 +338,10 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         uint256 proceeds = raised - setupFee;
 
         if (setupFee > 0) {
-            IERC20(terms.paymentToken).safeTransfer(address(feeCollector), setupFee);
+            _payExact(address(this), address(feeCollector), setupFee);
             feeCollector.notifyFeeReceived(terms.paymentToken, setupFee, BondaryFeeCollector.FeeType.SETUP);
         }
-        IERC20(terms.paymentToken).safeTransfer(terms.issuer, proceeds);
+        _payExact(address(this), terms.issuer, proceeds);
 
         issueDate            = terms.subscriptionEnd;
         nextCouponDate       = issueDate + terms.couponFrequency;
@@ -398,14 +378,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         emit AllocationClaimed(msg.sender, bonds);
     }
 
-    function claimRefund() external nonReentrant onlyState(State.FAILED) {
-        uint256 payment = paymentDeposited[msg.sender];
-        require(payment > 0, "Bond: no payment");
-        paymentDeposited[msg.sender] = 0;
-        subscriptions[msg.sender]    = 0;
-        IERC20(terms.paymentToken).safeTransfer(msg.sender, payment);
-        emit RefundClaimed(msg.sender, payment);
-    }
+    function claimRefund() external { _configure(); }
 
     // ------- COUPONS ---------------------------------------------------------
 
@@ -427,9 +400,9 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         platformFee = (couponAmount * platformCouponFeeBps) / BPS_DENOMINATOR;
         uint256 netCoupon   = couponAmount - platformFee;
 
-        IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(this), netCoupon);
+        _payExact(msg.sender, address(this), netCoupon);
         if (platformFee > 0) {
-            IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(feeCollector), platformFee);
+            _payExact(msg.sender, address(feeCollector), platformFee);
             feeCollector.notifyFeeReceived(terms.paymentToken, platformFee, BondaryFeeCollector.FeeType.COUPON);
         }
         if (_trackFractions) unallocatedCouponUnits += netCoupon;
@@ -465,11 +438,14 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         uint256 netInterest   = totalInterest - platformFee;
         uint256 totalNet      = principal + netInterest;
 
-        IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(this), totalNet);
+        _payExact(msg.sender, address(this), totalNet);
         if (platformFee > 0) {
-            IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(feeCollector), platformFee);
+            _payExact(msg.sender, address(feeCollector), platformFee);
             feeCollector.notifyFeeReceived(terms.paymentToken, platformFee, BondaryFeeCollector.FeeType.REDEMPTION);
         }
+        // Bullet interest shares the existing fraction ledger. Never add
+        // principal, buyback funds or emergency provisions to this reserve.
+        if (_trackFractions) unallocatedCouponUnits += netInterest;
         redemptionRate = (totalNet * PRECISION) / couponEligibleSupply;
         if (state == State.ACTIVE) _changeState(State.MATURED);
         emit BulletRepaid(totalNet + platformFee, platformFee);
@@ -488,7 +464,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         }
 
         uint256 principal = couponEligibleSupply * terms.faceValue;
-        IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(this), principal);
+        _payExact(msg.sender, address(this), principal);
         redemptionRate = (principal * PRECISION) / couponEligibleSupply;
         if (state == State.ACTIVE) _changeState(State.MATURED);
         emit PrincipalRepaid(principal);
@@ -510,12 +486,17 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         require(balanceOf(msg.sender) >= bondAmount,    "Bond: insufficient bonds");
         require(redemptionRate > 0,                     "Bond: principal not deposited");
 
-        uint256 payout = (bondAmount * redemptionRate) / PRECISION;
+        uint256 scaled = bondAmount * redemptionRate;
+        uint256 payout = scaled / PRECISION;
+        if (terms.paymentMode == PaymentMode.BULLET && unallocatedCouponUnits != 0) {
+            payout = bondAmount * terms.faceValue;
+            _creditCoupon(msg.sender, scaled - payout * PRECISION);
+        }
         _burnBondTokens(msg.sender, bondAmount);
         if (defaultSupply != 0) redeemedInDefault[msg.sender] += bondAmount;
         payout += _pendingCoupons[msg.sender];
         _pendingCoupons[msg.sender] = 0;
-        IERC20(terms.paymentToken).safeTransfer(msg.sender, payout);
+        _payExact(address(this), msg.sender, payout);
         emit BondsRedeemed(msg.sender, bondAmount, payout);
         if (couponEligibleSupply == 0) {
             _changeState(State.CLOSED);
@@ -541,8 +522,10 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
 
         earlyBuybackPool -= payout;
         _burnBondTokens(msg.sender, bondAmount);
-        IERC20(terms.paymentToken).safeTransfer(msg.sender, payout);
+        _payExact(address(this), msg.sender, payout);
         emit EarlyBuybackRedeemed(msg.sender, bondAmount, payout);
+        // Includes unclaimed allocations, unlike totalSupply().
+        if (couponEligibleSupply == 0) _changeState(State.CLOSED);
     }
 
     function withdrawEarlyBuybackPool() external { _configure(); }
@@ -661,9 +644,15 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         external
         override
         onlyRole(AGENT_ROLE)
+        nonReentrant
         returns (bool)
     {
-        require(balanceOf(lostWallet) > 0 || redeemedInDefault[lostWallet] > 0, "Bond: no tokens to recover");
+        bool allocation = !allocationClaimed[lostWallet] && subscriptions[lostWallet] != 0;
+        require(allocation || balanceOf(lostWallet) != 0 || redeemedInDefault[lostWallet] != 0
+            || _pendingCoupons[lostWallet] != 0
+            || (state != State.CLOSED && _couponRemainder[lostWallet] != 0)
+            || (_recordDate[lostWallet] > 1 && (redemptionRate == 0 || _couponCheckpoint[lostWallet] < totalCouponPerToken)),
+            "Bond: no tokens to recover");
         require(newWallet != address(0) && newWallet != lostWallet, "Bond: invalid recovery wallet");
 
         IIdentity recoveredIdentity = IIdentity(investorOnchainID);
@@ -677,6 +666,18 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
             emit IdentityRecoveryFallback(newWallet, "registerIdentity");
         }
 
+        if (allocation) {
+            // Claimed subscriptions are history, never a second mint entitlement.
+            if (allocationClaimed[newWallet]) {
+                delete subscriptions[newWallet];
+                delete paymentDeposited[newWallet];
+                delete allocationClaimed[newWallet];
+            }
+            subscriptions[newWallet] += subscriptions[lostWallet];
+            paymentDeposited[newWallet] += paymentDeposited[lostWallet];
+            delete subscriptions[lostWallet];
+            delete paymentDeposited[lostWallet];
+        }
         _moveTokensOnRecovery(lostWallet, newWallet);
 
         try _identityRegistry.deleteIdentity(lostWallet) {} catch {
@@ -874,7 +875,56 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
 /// initialization. Authorization and initializer checks run here with the
 /// original caller, before any changes to the proxy.
 contract BondConfiguration is BondStorage {
-    using SafeERC20 for IERC20;
+
+
+    function subscribe(uint256 bondAmount)
+        external
+        nonReentrant
+        whenNotPaused
+        onlyState(CorporateBond.State.SUBSCRIPTION)
+    {
+        require(block.timestamp < terms.subscriptionEnd, "Bond: subscription ended");
+        require(_identityRegistry.isVerified(msg.sender), "Bond: not compliant");
+        require(bondAmount > 0,                          "Bond: zero amount");
+
+        uint256 remaining = terms.totalIssuance - totalSubscribed - totalSupply();
+        require(remaining > 0, "Bond: fully subscribed");
+        require(bondAmount <= remaining, "Bond: exceeds remaining capacity");
+
+        uint256 payment = bondAmount * terms.issuancePrice;
+        require(payment >= terms.minInvestment, "Bond: below min investment");
+
+        subscriptions[msg.sender]    += bondAmount;
+        paymentDeposited[msg.sender] += payment;
+        totalSubscribed              += bondAmount;
+        totalPaymentReceived         += payment;
+
+        _payExact(msg.sender, address(this), payment);
+        emit Subscribed(msg.sender, bondAmount, payment);
+    }
+
+    function cancelSubscription() external nonReentrant onlyState(CorporateBond.State.SUBSCRIPTION) {
+        uint256 bonds   = subscriptions[msg.sender];
+        uint256 payment = paymentDeposited[msg.sender];
+        require(bonds > 0, "Bond: no subscription");
+
+        subscriptions[msg.sender]    = 0;
+        paymentDeposited[msg.sender] = 0;
+        totalSubscribed              -= bonds;
+        totalPaymentReceived         -= payment;
+
+        _payExact(address(this), msg.sender, payment);
+        emit SubscriptionCancelled(msg.sender, bonds, payment);
+    }
+
+    function claimRefund() external nonReentrant onlyState(CorporateBond.State.FAILED) {
+        uint256 payment = paymentDeposited[msg.sender];
+        require(payment > 0, "Bond: no payment");
+        paymentDeposited[msg.sender] = 0;
+        subscriptions[msg.sender]    = 0;
+        _payExact(address(this), msg.sender, payment);
+        emit RefundClaimed(msg.sender, payment);
+    }
 
     function proposeUpgrade(address newImplementation) external onlyRole(DEFAULT_ADMIN_ROLE) {
         require(pendingUpgradeImpl == address(0), "Bond: upgrade already pending");
@@ -905,7 +955,7 @@ contract BondConfiguration is BondStorage {
         require(ratePerBond <= type(uint256).max / PRECISION, "Bond: rate too high");
         require(block.timestamp < terms.maturityDate, "Bond: already matured");
 
-        IERC20(terms.paymentToken).safeTransferFrom(msg.sender, address(this), totalFunds);
+        _payExact(msg.sender, address(this), totalFunds);
         if (earlyBuybackPool > 0) {
             require(
                 ratePerBond * PRECISION == earlyBuybackRate,
@@ -925,19 +975,19 @@ contract BondConfiguration is BondStorage {
         uint256 remaining = earlyBuybackPool;
         require(remaining > 0, "Bond: empty buyback pool");
         earlyBuybackPool = 0;
-        IERC20(terms.paymentToken).safeTransfer(terms.issuer, remaining);
+        _payExact(address(this), terms.issuer, remaining);
         emit EarlyBuybackPoolWithdrawn(remaining);
     }
 
     function claimCoupons() external nonReentrant {
-        require(terms.paymentMode == CorporateBond.PaymentMode.COUPON, "Bond: not coupon mode");
+        require(terms.paymentMode == CorporateBond.PaymentMode.COUPON || state == CorporateBond.State.CLOSED, "Bond: not coupon mode");
         require(_identityRegistry.isVerified(msg.sender), "Bond: holder not compliant");
         require(!_frozen[msg.sender], "Bond: wallet frozen");
         _accrueCoupon(msg.sender);
         uint256 amount = _pendingCoupons[msg.sender];
         require(amount > 0, "Bond: nothing to claim");
         _pendingCoupons[msg.sender] = 0;
-        IERC20(terms.paymentToken).safeTransfer(msg.sender, amount);
+        _payExact(address(this), msg.sender, amount);
         emit CouponsClaimed(msg.sender, amount);
     }
 
@@ -967,14 +1017,11 @@ contract BondConfiguration is BondStorage {
         _couponRemainder[msg.sender] -= fraction;
         _pendingCoupons[msg.sender] -= whole;
         if (fraction != 0) _creditCoupon(recipient, fraction);
-        if (whole != 0) IERC20(terms.paymentToken).safeTransfer(recipient, whole);
+        if (whole != 0) _payExact(address(this), recipient, whole);
     }
 
     function _provision(uint256 amount) private {
-        IERC20 token = IERC20(terms.paymentToken);
-        uint256 beforeBalance = token.balanceOf(address(this));
-        token.safeTransferFrom(msg.sender, address(this), amount);
-        require(token.balanceOf(address(this)) == beforeBalance + amount, "Bond: short deposit");
+        _payExact(msg.sender, address(this), amount);
     }
 
     /// Payment-token base units per original bond. Allow later instalments
@@ -995,7 +1042,7 @@ contract BondConfiguration is BondStorage {
         uint256 amount = entitlement - recoveryPaid[msg.sender];
         require(amount != 0, "Bond: nothing to recover");
         recoveryPaid[msg.sender] = entitlement;
-        IERC20(terms.paymentToken).safeTransfer(msg.sender, amount);
+        _payExact(address(this), msg.sender, amount);
         emit RecoveryClaimed(msg.sender, amount);
     }
 
