@@ -1,5 +1,7 @@
 # Bondary — Tokenized Corporate Bonds (ERC-3643)
 
+[Registre des audits Bondary et USBS](AUDIT.md)
+
 Bondary provides tokenized corporate bond issuance, peer-to-peer secondary
 trading, on-chain coupons and redemptions on EVM chains.
 
