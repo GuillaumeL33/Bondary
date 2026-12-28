@@ -1,10 +1,8 @@
 # Registre des audits Bondary et USBS
 
-## Situation après la nuit 4 sur 10
+## Situation après la nuit 5 sur 10
 
-**22 constats identifiés** dans les comptes rendus disponibles. Les correctifs des 22 constats figurent sur les branches principales. La publication du code et le déploiement sur un réseau sont suivis séparément.
-
-Le bilan transmis mentionne 27 constats, dont 19 corrigés dans les scénarios revalidés. La correspondance avec ces 19 identifiants manque. Cinq fiches restent à rapprocher du total annoncé. Le nombre de constats ouverts demeure indéterminé.
+Le rapport sur `b79c9f6` recense 31 constats, dont 23 corrigés dans les scénarios revalidés. Le registre contient 26 identifiants détaillés. Il manque donc cinq fiches pour rapprocher les deux bilans. Les correctifs de cette nuit sont locaux et restent à revalider indépendamment.
 
 Les numéros B-001, B-005, U-001, U-002, U-003 et U-009 sont absents des listes détaillées. Ces six lacunes de numérotation ne permettent ni de reconstituer les cinq fiches ni de leur attribuer un statut.
 
@@ -31,11 +29,16 @@ Les liens de test pointent vers un contrôle associé au correctif. La colonne �
 | 3 | U-013 | Moyenne à élevée | Préserver le prix attribué lors du remplacement du Pricer. | [f4b3780](https://github.com/GuillaumeL33/usbs/commit/f4b378039620ff8afec90a1c9f19e649061f4731) | [test_equalRedemptionsAcrossPricerChange](https://github.com/GuillaumeL33/usbs/blob/f4b378039620ff8afec90a1c9f19e649061f4731/forge-tests/usbs/USBSManager.t.sol#L41) | À documenter |
 | 3 | U-014 | Moyenne | Vérifier la chronologie et la concordance du prix et de sa date avec l’oracle. | [f4b3780](https://github.com/GuillaumeL33/usbs/commit/f4b378039620ff8afec90a1c9f19e649061f4731) | [test_catchUpCannotRegressOrReplaceTimestamp](https://github.com/GuillaumeL33/usbs/blob/f4b378039620ff8afec90a1c9f19e649061f4731/forge-tests/rwaHub/PricerWithOracle.t.sol#L214) | À documenter |
 | 3 | U-015 | Faible à moyenne | Exiger une progression des rounds et des dates d’observation. | [f4b3780](https://github.com/GuillaumeL33/usbs/commit/f4b378039620ff8afec90a1c9f19e649061f4731) | [test_roundCannotGoBackwards](https://github.com/GuillaumeL33/usbs/blob/f4b378039620ff8afec90a1c9f19e649061f4731/forge-tests/rwaOracles/RWAOracleExternalComparisonCheck.t.sol#L114) | À documenter |
-| 4 | B-008 | Moyenne | Récupérer les coupons après la vente de tous les titres. | [38b6ad8](https://github.com/GuillaumeL33/Bondary/commit/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06) | [test_recoveryAfterSellingAllBonds](https://github.com/GuillaumeL33/Bondary/blob/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06/test/CorporateBond.t.sol#L983) | À documenter |
-| 4 | B-010 | Élevée | Migrer les allocations non réclamées sans réémettre les titres déjà reçus. | [38b6ad8](https://github.com/GuillaumeL33/Bondary/commit/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06) | [test_recoveryDoesNotRemintClaimedDestination](https://github.com/GuillaumeL33/Bondary/blob/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06/test/CorporateBond.t.sol#L953) | À documenter |
-| 4 | B-011 | Faible | Cumuler les fractions d’intérêt Bullet et répartir le solde après clôture. | [38b6ad8](https://github.com/GuillaumeL33/Bondary/commit/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06) | [testFuzz_bulletSplitConservesAllFunds](https://github.com/GuillaumeL33/Bondary/blob/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06/test/CorporateBond.t.sol#L1030) | À documenter |
-| 4 | B-012 | Moyenne | Clôturer après rachat intégral en tenant compte des réservations restantes. | [38b6ad8](https://github.com/GuillaumeL33/Bondary/commit/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06) | [test_fullBuybackClosesOnlyAfterRemainingAllocationAndSettles](https://github.com/GuillaumeL33/Bondary/blob/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06/test/CorporateBond.t.sol#L1001) | À documenter |
-| 4 | B-013 | Moyenne | Limiter les jetons admis par la factory et vérifier les débits et crédits effectifs. | [38b6ad8](https://github.com/GuillaumeL33/Bondary/commit/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06) | [test_taxedRefundRevertsAndPreservesDebt](https://github.com/GuillaumeL33/Bondary/blob/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06/test/CorporateBond.t.sol#L1083) | À documenter |
+| 4 | B-008 | Moyenne | Récupérer les coupons après la vente de tous les titres. | [38b6ad8](https://github.com/GuillaumeL33/Bondary/commit/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06) | [test_recoveryAfterSellingAllBonds](https://github.com/GuillaumeL33/Bondary/blob/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06/test/CorporateBond.t.sol#L983) | Validé selon le rapport de la nuit 5 sur b79c9f6 |
+| 4 | B-010 | Élevée | Migrer les allocations non réclamées sans réémettre les titres déjà reçus. | [38b6ad8](https://github.com/GuillaumeL33/Bondary/commit/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06) | [test_recoveryDoesNotRemintClaimedDestination](https://github.com/GuillaumeL33/Bondary/blob/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06/test/CorporateBond.t.sol#L953) | Validé selon le rapport de la nuit 5 sur b79c9f6 |
+| 4 | B-011 | Faible | Cumuler les fractions d’intérêt Bullet et répartir le solde après clôture. | [38b6ad8](https://github.com/GuillaumeL33/Bondary/commit/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06) | [testFuzz_bulletSplitConservesAllFunds](https://github.com/GuillaumeL33/Bondary/blob/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06/test/CorporateBond.t.sol#L1030) | Validé selon le rapport de la nuit 5 sur b79c9f6 |
+| 4 | B-012 | Moyenne | Clôturer après rachat intégral en tenant compte des réservations restantes. | [38b6ad8](https://github.com/GuillaumeL33/Bondary/commit/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06) | [test_fullBuybackClosesOnlyAfterRemainingAllocationAndSettles](https://github.com/GuillaumeL33/Bondary/blob/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06/test/CorporateBond.t.sol#L1001) | Rachats validés. Destruction totale reprise en nuit 5 |
+| 4 | B-013 | Moyenne | Limiter les jetons admis par la factory et vérifier les débits et crédits effectifs. | [38b6ad8](https://github.com/GuillaumeL33/Bondary/commit/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06) | [test_taxedRefundRevertsAndPreservesDebt](https://github.com/GuillaumeL33/Bondary/blob/38b6ad89333d3048f1ed29a4f84a6a16fd9b7b06/test/CorporateBond.t.sol#L1083) | Validé selon le rapport de la nuit 5 sur b79c9f6 |
+| 5 | B-012 | Moyenne | Clôture après la dernière destruction, réservations incluses. | [Contrat](src/CorporateBond.sol) | [test_FinalAgentBurnClosesAndSettles](test/Marketplace.t.sol) | À revalider |
+| 5 | B-014 | Moyenne conditionnelle | Débit et crédit exacts pour le vendeur et le collecteur. | [Contrat](src/BondaryMarketplace.sol) | [test_TaxOnSellerOrFeeRevertsWholeTrade](test/Marketplace.t.sol) | À revalider |
+| 5 | B-015 | Moyenne | Interdire les mutations administratives globales du séquestre. | [Contrat](src/CorporateBond.sol) | [test_EscrowRejectsAgentAndDirectDeposits](test/Marketplace.t.sol) | À revalider |
+| 5 | B-016 | Moyenne | Refuser les dépôts directs et isoler la reprise historique. | [Contrat](src/CorporateBond.sol) | [test_LegacyRecoveryRequiresEmptyBookAndMovesCoupons](test/Marketplace.t.sol) | À revalider |
+| 5 | B-017 | Faible | Déduire les frais déjà notifiés du solde disponible par jeton. | [Contrat](src/BondaryFeeCollector.sol) | [test_FeesCannotReuseReceiptsAfterWithdrawal](test/Marketplace.t.sol) | À revalider |
 
 ## Historique des vérifications
 
@@ -44,9 +47,21 @@ Les liens de test pointent vers un contrôle associé au correctif. La colonne �
 - Nuit 3 — USBS. 223 tests Solidity réussis localement, hors configuration de production. Le [correctif suivant de U-004](https://github.com/GuillaumeL33/usbs/commit/f4b3780) verrouille le prix dès l’attribution.
 - Nuit 4 — Bondary. 129 tests locaux réussis sur le commit `38b6ad8`, dont 256 essais de fractionnement Bullet dans un test. Les tests de cette nuit se trouvent dans `test/CorporateBond.t.sol` et `test/CouponSettlement.t.sol` sur cette version.
 
-## Nuits 5 à 10
+## Nuit 5 — conditions de migration
 
-La nuit 5 est prévue sur la marketplace, les ordres et les commissions. Les périmètres des nuits 6 à 10 restent à préciser.
+Sur la base de `b79c9f6`, 134 tests Foundry réussis (129 existants et 5 nouveaux). Les 13 tests indépendants du rapport ne sont pas inclus. Compilation Solidity 0.8.24 avec viaIR. Les 49 champs précédents conservent leurs emplacements, les deux nouvelles tables utilisent les emplacements 59 et 60 de la réserve.
+
+
+- Les proxys de titres nécessitent une proposition de mise à niveau et le délai UUPS. Le collecteur et le marché sont non modifiables. Pour couvrir B-014 et B-017, prévoir de nouvelles instances et vérifier les références de la factory et des émissions existantes avant toute bascule.
+- Réserver le rôle `AUTHORIZED_SOURCE_ROLE` aux contrats du protocole. Les adresses de ce rôle sont protégées comme séquestres. Pour un ancien marché, maintenir son rôle pendant toute la migration et jusqu’au règlement des coupons. Les nouveaux dépôts autorisés mémorisent le séquestre même en cas de révocation.
+- Pour chaque émission, rapprocher les événements Transfer, les ordres et les coupons. Dénouer chaque ordre concerné, puis suspendre le marché. L’administrateur du titre peut appeler `recoverLegacyEscrow(market, recipient)` par lots de 64 ordres. Un ordre actif de cette émission bloque la reprise. Vérifier les événements LegacyScan et LegacyReleased sur le proxy.
+- La reprise déplace tout le solde résiduel et ses droits ensemble. Le contrat ne peut pas retrouver les propriétaires de dépôts sans ordre. Utiliser uniquement un destinataire vérifié après justification de la propriété ou un compte de restitution contrôlé en cas de pluralité de bénéficiaires. Conserver les preuves de répartition.
+- Pour un ancien titre actif déjà sans encours, appeler `closeEmptyIssue()`, puis `settleCouponRounding(64)` jusqu’à épuisement des unités non attribuées.
+- La comptabilité des frais empêche la réutilisation d’un encaissement. Elle ne prouve pas l’origine d’un virement spontané non notifié.
+
+## Nuits 6 à 10
+
+La nuit 6 portera sur les droits administratifs, la conformité et les transferts de Bondary et USBS.
 
 À chaque rapport, ajouter une ligne par nouvel identifiant ou mettre à jour le constat existant. Noter la version auditée, le scénario reproduit, le correctif et le test. Consigner séparément la publication et le réseau de déploiement avec l’adresse du contrat. Pour clôturer un constat, rattacher la preuve de revalidation à son identifiant et au commit effectivement contrôlé. En cas de régression, garder l’historique et rouvrir le constat.
 

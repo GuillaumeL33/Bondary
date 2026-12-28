@@ -13,6 +13,12 @@ import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Ini
 import {BondaryFeeCollector} from "./BondaryFeeCollector.sol";
 import {IERC3643, ICompliance, IIdentity, IIdentityRegistry} from "./interfaces/IERC3643.sol";
 
+interface ILegacyEscrow {
+    function nextOrderId() external view returns (uint256);
+    function paused() external view returns (bool);
+    function orders(uint256) external view returns (address, address, uint256, uint256, uint256, uint256, bool);
+}
+
 /// @dev Shared layout for the proxy implementation and its fixed configuration
 /// module. Keep fields in proxy order, including the reserved gap.
 abstract contract BondStorage is
@@ -109,7 +115,25 @@ abstract contract BondStorage is
     uint256 public recoveredPerBond;
     mapping(address => uint256) public redeemedInDefault;
     mapping(address => uint256) public recoveryPaid;
-    uint256[31] private __gap;
+    // Custody protection survives revocation of the fee notification role.
+    mapping(address => bool) internal _custodian;
+    mapping(address => uint256) internal _clearedOrders;
+    uint256[29] private __gap;
+
+    error ProtectedEscrow();
+
+    function _freezePartialTokens(address userAddress, uint256 amount) internal {
+        if (_protected(userAddress)) revert ProtectedEscrow();
+        require(userAddress != address(0), "Bond: zero user");
+        require(balanceOf(userAddress) >= _frozenTokens[userAddress] + amount, "Bond: amount exceeds balance");
+        _frozenTokens[userAddress] += amount;
+        emit IERC3643.TokensFrozen(userAddress, amount);
+    }
+
+    function _protected(address account) internal view returns (bool) {
+        return account != address(0) && (_custodian[account] ||
+            feeCollector.hasRole(keccak256("AUTHORIZED_SOURCE_ROLE"), account));
+    }
 
     event RecoveryFunded(uint256 amount, uint256 cumulativePerBond);
     event RecoveryClaimed(address indexed holder, uint256 amount);
@@ -269,6 +293,12 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
     }
 
     function _update(address from, address to, uint256 value) internal override {
+        // The marketplace itself pulls a listing and releases it by order ID.
+        if (_protected(to)) {
+            if (msg.sender != to || from == address(0) || _forcedTransferInProgress) revert ProtectedEscrow();
+            _custodian[to] = true;
+        }
+        if (_protected(from) && msg.sender != from && msg.sender != address(this)) revert ProtectedEscrow();
         if (!_forcedTransferInProgress) {
             if (from != address(0) && to != address(0)) {
                 require(!paused(), "Pausable: paused");
@@ -588,18 +618,9 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
     function setIdentityRegistry(address) external override { _configure(); }
     function setCompliance(address) external override { _configure(); }
 
-    function setAddressFrozen(address userAddress, bool freeze) public override onlyRole(AGENT_ROLE) {
-        _frozen[userAddress] = freeze;
-        emit AddressFrozen(userAddress, freeze, msg.sender);
-    }
-
-    function freezePartialTokens(address userAddress, uint256 amount) public override onlyRole(AGENT_ROLE) {
-        _freezePartialTokens(userAddress, amount);
-    }
-
-    function unfreezePartialTokens(address userAddress, uint256 amount) public override onlyRole(AGENT_ROLE) {
-        _unfreezePartialTokens(userAddress, amount);
-    }
+    function setAddressFrozen(address, bool) external override { _configure(); }
+    function freezePartialTokens(address, uint256) external override { _configure(); }
+    function unfreezePartialTokens(address, uint256) external override { _configure(); }
 
     function forcedTransfer(address from, address to, uint256 amount)
         public
@@ -638,6 +659,21 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         require(redemptionRate == 0, "Bond: already repaid");
         require(block.timestamp < terms.maturityDate, "Bond: already matured");
         _agentBurnBondTokens(userAddress, amount);
+        if (state == State.ACTIVE && couponEligibleSupply == 0) _changeState(State.CLOSED);
+    }
+
+    /// Unblock proxies upgraded after an agent already burned the last unit.
+    function closeEmptyIssue() external onlyState(State.ACTIVE) {
+        require(couponEligibleSupply == 0);
+        _changeState(State.CLOSED);
+    }
+
+    function recoverLegacyEscrow(address, address) external { _configure(); }
+
+    // Only the fixed configuration module can call back through the proxy.
+    function releaseLegacy(address market, address recipient) external {
+        if (msg.sender != address(this)) revert ProtectedEscrow();
+        _moveTokensOnRecovery(market, recipient);
     }
 
     function recoveryAddress(address lostWallet, address newWallet, address investorOnchainID)
@@ -647,6 +683,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         nonReentrant
         returns (bool)
     {
+        if (_protected(lostWallet) || _protected(newWallet)) revert ProtectedEscrow();
         bool allocation = !allocationClaimed[lostWallet] && subscriptions[lostWallet] != 0;
         require(allocation || balanceOf(lostWallet) != 0 || redeemedInDefault[lostWallet] != 0
             || _pendingCoupons[lostWallet] != 0
@@ -725,7 +762,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         }
         if (wasFrozen) {
             _frozen[newWallet] = true;
-            emit AddressFrozen(newWallet, true, msg.sender);
+            emit IERC3643.AddressFrozen(newWallet, true, msg.sender);
         }
     }
 
@@ -769,35 +806,9 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         }
     }
 
-    function batchSetAddressFrozen(address[] calldata userAddresses, bool[] calldata freeze) external override {
-        require(userAddresses.length == freeze.length, "Bond: length mismatch");
-        require(userAddresses.length <= MAX_BATCH_SIZE, "Bond: batch too large");
-        for (uint256 i = 0; i < userAddresses.length; i++) {
-            setAddressFrozen(userAddresses[i], freeze[i]);
-        }
-    }
-
-    function batchFreezePartialTokens(address[] calldata userAddresses, uint256[] calldata amounts)
-        external
-        override
-    {
-        require(userAddresses.length == amounts.length, "Bond: length mismatch");
-        require(userAddresses.length <= MAX_BATCH_SIZE, "Bond: batch too large");
-        for (uint256 i = 0; i < userAddresses.length; i++) {
-            freezePartialTokens(userAddresses[i], amounts[i]);
-        }
-    }
-
-    function batchUnfreezePartialTokens(address[] calldata userAddresses, uint256[] calldata amounts)
-        external
-        override
-    {
-        require(userAddresses.length == amounts.length, "Bond: length mismatch");
-        require(userAddresses.length <= MAX_BATCH_SIZE, "Bond: batch too large");
-        for (uint256 i = 0; i < userAddresses.length; i++) {
-            unfreezePartialTokens(userAddresses[i], amounts[i]);
-        }
-    }
+    function batchSetAddressFrozen(address[] calldata, bool[] calldata) external override { _configure(); }
+    function batchFreezePartialTokens(address[] calldata, uint256[] calldata) external override { _configure(); }
+    function batchUnfreezePartialTokens(address[] calldata, uint256[] calldata) external override { _configure(); }
 
     // ------- PAUSE + UPGRADE TIMELOCK ----------------------------------------
 
@@ -807,26 +818,13 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
     function proposeUpgrade(address) external { _configure(); }
     function cancelUpgrade() external { _configure(); }
 
-    function _freezePartialTokens(address userAddress, uint256 amount) internal {
-        require(userAddress != address(0), "Bond: zero user");
-        require(balanceOf(userAddress) >= _frozenTokens[userAddress] + amount, "Bond: amount exceeds balance");
-        _frozenTokens[userAddress] += amount;
-        emit TokensFrozen(userAddress, amount);
-    }
-
-    function _unfreezePartialTokens(address userAddress, uint256 amount) internal {
-        require(_frozenTokens[userAddress] >= amount, "Bond: amount exceeds frozen");
-        _frozenTokens[userAddress] -= amount;
-        emit TokensUnfrozen(userAddress, amount);
-    }
-
     function _forceTransferTokens(address from, address to, uint256 amount) internal {
         require(balanceOf(from) >= amount, "Bond: insufficient bonds");
         uint256 freeBalance = balanceOf(from) - _frozenTokens[from];
         if (amount > freeBalance) {
             uint256 tokensToUnfreeze = amount - freeBalance;
             _frozenTokens[from] -= tokensToUnfreeze;
-            emit TokensUnfrozen(from, tokensToUnfreeze);
+            emit IERC3643.TokensUnfrozen(from, tokensToUnfreeze);
         }
         _forcedTransferInProgress = true;
         _transfer(from, to, amount);
@@ -848,7 +846,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         if (amount > freeBalance) {
             uint256 tokensToUnfreeze = amount - freeBalance;
             _frozenTokens[userAddress] -= tokensToUnfreeze;
-            emit TokensUnfrozen(userAddress, tokensToUnfreeze);
+            emit IERC3643.TokensUnfrozen(userAddress, tokensToUnfreeze);
         }
         couponEligibleSupply -= amount;
         _burn(userAddress, amount);
@@ -875,6 +873,84 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
 /// initialization. Authorization and initializer checks run here with the
 /// original caller, before any changes to the proxy.
 contract BondConfiguration is BondStorage {
+    event LegacyScan(address indexed market, uint256 cursor, uint256 total);
+    event LegacyReleased(address indexed market, address indexed recipient, uint256 amount);
+
+    /// For an upgraded bond only. Pause the market after resolving its orders.
+    /// Closed IDs are immutable and never reused, so scans can resume safely.
+    function recoverLegacyEscrow(address market, address recipient)
+        external onlyRole(DEFAULT_ADMIN_ROLE) nonReentrant
+    {
+        ILegacyEscrow book = ILegacyEscrow(market);
+        if (!_protected(market) || !book.paused() || _protected(recipient)
+            || !_identityRegistry.isVerified(recipient) || _frozen[recipient]
+            || _frozen[market] || _frozenTokens[market] != 0) revert ProtectedEscrow();
+        uint256 cursor = _clearedOrders[market];
+        uint256 total = book.nextOrderId();
+        uint256 end = cursor + 64;
+        while (cursor < total && cursor < end) {
+            (address issue,,,,,,bool active) = book.orders(cursor);
+            if (active && issue == address(this)) revert ProtectedEscrow();
+            ++cursor;
+        }
+        _clearedOrders[market] = cursor;
+        emit LegacyScan(market, cursor, total);
+        if (cursor != total) return;
+        uint256 amount = balanceOf(market);
+        if (amount == 0) revert ProtectedEscrow();
+        CorporateBond(address(this)).releaseLegacy(market, recipient);
+        emit LegacyReleased(market, recipient, amount);
+    }
+
+    function setAddressFrozen(address userAddress, bool freeze) public onlyRole(AGENT_ROLE) {
+        if (freeze && _protected(userAddress)) revert ProtectedEscrow();
+        _frozen[userAddress] = freeze;
+        emit IERC3643.AddressFrozen(userAddress, freeze, msg.sender);
+    }
+
+    function freezePartialTokens(address userAddress, uint256 amount) public onlyRole(AGENT_ROLE) {
+        _freezePartialTokens(userAddress, amount);
+    }
+
+    function unfreezePartialTokens(address userAddress, uint256 amount) public onlyRole(AGENT_ROLE) {
+        _unfreezePartialTokens(userAddress, amount);
+    }
+
+    function batchSetAddressFrozen(address[] calldata userAddresses, bool[] calldata freeze) external {
+        require(userAddresses.length == freeze.length, "Bond: length mismatch");
+        require(userAddresses.length <= MAX_BATCH_SIZE, "Bond: batch too large");
+        for (uint256 i = 0; i < userAddresses.length; i++) {
+            setAddressFrozen(userAddresses[i], freeze[i]);
+        }
+    }
+
+    function batchFreezePartialTokens(address[] calldata userAddresses, uint256[] calldata amounts)
+        external
+    {
+        require(userAddresses.length == amounts.length, "Bond: length mismatch");
+        require(userAddresses.length <= MAX_BATCH_SIZE, "Bond: batch too large");
+        for (uint256 i = 0; i < userAddresses.length; i++) {
+            freezePartialTokens(userAddresses[i], amounts[i]);
+        }
+    }
+
+    function batchUnfreezePartialTokens(address[] calldata userAddresses, uint256[] calldata amounts)
+        external
+    {
+        require(userAddresses.length == amounts.length, "Bond: length mismatch");
+        require(userAddresses.length <= MAX_BATCH_SIZE, "Bond: batch too large");
+        for (uint256 i = 0; i < userAddresses.length; i++) {
+            unfreezePartialTokens(userAddresses[i], amounts[i]);
+        }
+    }
+
+    function _unfreezePartialTokens(address userAddress, uint256 amount) internal {
+        require(_frozenTokens[userAddress] >= amount, "Bond: amount exceeds frozen");
+        _frozenTokens[userAddress] -= amount;
+        emit IERC3643.TokensUnfrozen(userAddress, amount);
+    }
+
+
 
 
     function subscribe(uint256 bondAmount)

@@ -632,4 +632,122 @@ contract MarketplaceTest is Test {
         bond.payCoupon();
         vm.stopPrank();
     }
+
+    function test_FinalAgentBurnClosesAndSettles() public {
+        _coupon();
+        vm.startPrank(admin);
+        bond.burn(alice, 500);
+        assertEq(uint256(bond.state()), uint256(CorporateBond.State.ACTIVE));
+        vm.expectRevert();
+        bond.closeEmptyIssue();
+        bond.burn(bob, 300);
+        vm.stopPrank();
+        assertEq(uint256(bond.state()), uint256(CorporateBond.State.CLOSED));
+        bond.settleCouponRounding(64);
+        assertEq(bond.unallocatedCouponUnits(), 0);
+        assertEq(bond.pendingCoupons(alice) + bond.pendingCoupons(bob), usdc.balanceOf(address(bond)));
+    }
+
+    function test_EscrowRejectsAgentAndDirectDeposits() public {
+        address market = address(marketplace);
+        vm.prank(alice);
+        vm.expectRevert(bytes4(keccak256("ProtectedEscrow()")));
+        bond.transfer(market, 1);
+        uint256 first = _list(alice, 10);
+        uint256 second = _list(bob, 20);
+        vm.startPrank(admin);
+        vm.expectRevert(bytes4(keccak256("ProtectedEscrow()")));
+        bond.forcedTransfer(market, charlie, 1);
+        vm.expectRevert(bytes4(keccak256("ProtectedEscrow()")));
+        bond.forcedTransfer(alice, market, 1);
+        vm.expectRevert(bytes4(keccak256("ProtectedEscrow()")));
+        bond.burn(market, 1);
+        vm.expectRevert(bytes4(keccak256("ProtectedEscrow()")));
+        bond.freezePartialTokens(market, 1);
+        vm.stopPrank();
+        _coupon();
+        vm.prank(bob);
+        marketplace.cancelOrder(second);
+        vm.prank(alice);
+        marketplace.cancelOrder(first);
+        assertEq(bond.balanceOf(alice), 500);
+        assertEq(bond.balanceOf(bob), 300);
+        assertEq(bond.balanceOf(market), 0);
+    }
+
+    function test_LegacyRecoveryRequiresEmptyBookAndMovesCoupons() public {
+        address market = address(marketplace);
+        // Recreate an unattributed historical balance without a live order.
+        vm.prank(alice);
+        bond.approve(market, 5);
+        vm.prank(market);
+        bond.transferFrom(alice, market, 5);
+        uint256 id = _list(bob, 20);
+        _coupon();
+        vm.startPrank(admin);
+        marketplace.pause();
+        vm.expectRevert(bytes4(keccak256("ProtectedEscrow()")));
+        bond.recoverLegacyEscrow(market, alice);
+        marketplace.unpause();
+        marketplace.cancelOrder(id);
+        marketplace.pause();
+        vm.stopPrank();
+        vm.expectRevert();
+        bond.releaseLegacy(market, bob);
+        vm.prank(admin);
+        bond.recoverLegacyEscrow(market, alice);
+        assertEq(bond.balanceOf(alice), 500);
+        assertEq(bond.balanceOf(bob), 300);
+        assertEq(bond.pendingCoupons(market), 0);
+        assertEq(bond.pendingCoupons(alice), 500 * bond.totalCouponPerToken() / 1e18);
+    }
+
+    function test_FeesCannotReuseReceiptsAfterWithdrawal() public {
+        uint256 initial = feeCollector.accountedFees(address(usdc));
+        usdc.mint(address(feeCollector), 100);
+        vm.startPrank(address(marketplace));
+        feeCollector.notifyFeeReceived(address(usdc), 70, BondaryFeeCollector.FeeType.MARKETPLACE);
+        feeCollector.notifyFeeReceived(address(usdc), 30, BondaryFeeCollector.FeeType.PENALTY);
+        vm.expectRevert("FeeCollector: insufficient balance for fee");
+        feeCollector.notifyFeeReceived(address(usdc), 1, BondaryFeeCollector.FeeType.PENALTY);
+        vm.stopPrank();
+        vm.prank(admin);
+        feeCollector.withdraw(address(usdc), admin, 40);
+        assertEq(feeCollector.accountedFees(address(usdc)), initial + 60);
+        vm.prank(address(marketplace));
+        vm.expectRevert("FeeCollector: insufficient balance for fee");
+        feeCollector.notifyFeeReceived(address(usdc), 1, BondaryFeeCollector.FeeType.PENALTY);
+    }
+
+    function test_TaxOnSellerOrFeeRevertsWholeTrade() public {
+        uint256 id = _list(alice, 1);
+        usdc.mint(charlie, 2 * FACE_VALUE);
+        vm.prank(charlie);
+        usdc.approve(address(marketplace), 2 * FACE_VALUE);
+        vm.etch(address(usdc), address(new ChangedToken()).code);
+        for (uint256 i; i < 3; ++i) {
+            ChangedToken(address(usdc)).configure(i == 0 ? alice : address(feeCollector), i == 2);
+            vm.prank(charlie);
+            vm.expectRevert(BondaryMarketplace.InexactPayment.selector);
+            marketplace.fillOrder(id);
+            assertTrue(marketplace.getOrder(id).active);
+            assertEq(usdc.balanceOf(charlie), 2 * FACE_VALUE);
+            assertEq(bond.balanceOf(address(marketplace)), 1);
+        }
+    }
+}
+
+contract ChangedToken is ERC20Mock {
+    address private taxed;
+    bool private surcharge;
+
+    function configure(address recipient, bool extra) external {
+        taxed = recipient;
+        surcharge = extra;
+    }
+
+    function _update(address from, address to, uint256 amount) internal override {
+        super._update(from, to, amount);
+        if (to == taxed) super._update(surcharge ? from : to, address(0), 1);
+    }
 }

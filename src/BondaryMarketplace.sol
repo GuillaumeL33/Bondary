@@ -137,6 +137,7 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
         uint256 pricePerBond
     ) external nonReentrant whenNotPaused returns (uint256 orderId) {
         require(factory.isOfficialBond(bond),         "Marketplace: not official bond");
+        require(feeCollector.hasRole(feeCollector.AUTHORIZED_SOURCE_ROLE(), address(this)), "Marketplace: unauthorized escrow");
         require(compliance.isVerified(msg.sender),    "Marketplace: seller not compliant");
         require(bondAmount > 0,                       "Marketplace: zero amount");
         require(pricePerBond > 0,                     "Marketplace: zero price");
@@ -215,11 +216,11 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
         order.active = false;
 
         // Paiement acheteur → vendeur (net de frais)
-        IERC20(paymentToken).safeTransferFrom(msg.sender, seller, sellerReceives);
+        _payExact(IERC20(paymentToken), seller, sellerReceives);
 
         // Paiement acheteur → FeeCollector
         if (totalFees > 0) {
-            IERC20(paymentToken).safeTransferFrom(msg.sender, address(feeCollector), totalFees);
+            _payExact(IERC20(paymentToken), address(feeCollector), totalFees);
             if (tradingFee > 0) {
                 feeCollector.notifyFeeReceived(
                     paymentToken, tradingFee, BondaryFeeCollector.FeeType.MARKETPLACE
@@ -310,6 +311,16 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
         if (scaled == 0 && (order.active || block.timestamp < bond.getTerms().maturityDate)) return;
         bond.distributeEscrow(recipient, scaled, order.active ? 0 : order.bondAmount);
         emit EscrowCouponsPaid(orderId, recipient, scaled / bond.PRECISION());
+    }
+
+    error InexactPayment();
+
+    function _payExact(IERC20 token, address recipient, uint256 amount) private {
+        uint256 debit = token.balanceOf(msg.sender);
+        uint256 credit = token.balanceOf(recipient);
+        token.safeTransferFrom(msg.sender, recipient, amount);
+        if (token.balanceOf(msg.sender) != debit - amount || token.balanceOf(recipient) != credit + amount)
+            revert InexactPayment();
     }
 
     function updateFees(uint256 _tradingFeeBps, uint256 _earlyExitPenaltyBps)
