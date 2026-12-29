@@ -331,6 +331,17 @@ contract MarketplaceTest is Test {
         vm.stopPrank();
         assertTrue(marketplace.getOrder(id).active);
         assertEq(usdc.balanceOf(charlie), cost);
+        vm.prank(alice);
+        vm.expectRevert("Marketplace: seller not compliant");
+        marketplace.cancelOrder(id);
+        vm.startPrank(admin);
+        vm.expectRevert("Marketplace: recipient not compliant");
+        marketplace.recoverEscrowedBonds(id, bob);
+        uint256 beforeBalance = bond.balanceOf(charlie);
+        marketplace.recoverEscrowedBonds(id, charlie);
+        vm.stopPrank();
+        assertEq(bond.balanceOf(charlie), beforeBalance + 50);
+        assertFalse(marketplace.getOrder(id).active);
     }
 
     function test_FillOrder_RevertIfSelfTrade() public {

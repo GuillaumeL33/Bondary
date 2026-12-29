@@ -138,7 +138,7 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
     ) external nonReentrant whenNotPaused returns (uint256 orderId) {
         require(factory.isOfficialBond(bond),         "Marketplace: not official bond");
         require(feeCollector.hasRole(feeCollector.AUTHORIZED_SOURCE_ROLE(), address(this)), "Marketplace: unauthorized escrow");
-        require(compliance.isVerified(msg.sender),    "Marketplace: seller not compliant");
+        require(_verified(bond, msg.sender),    "Marketplace: seller not compliant");
         require(bondAmount > 0,                       "Marketplace: zero amount");
         require(pricePerBond > 0,                     "Marketplace: zero price");
         CorporateBond cb = CorporateBond(bond);
@@ -179,14 +179,14 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
     function fillOrder(uint256 orderId) external nonReentrant whenNotPaused {
         Order storage order = orders[orderId];
         require(order.active,                          "Marketplace: order not active");
-        require(compliance.isVerified(msg.sender),     "Marketplace: buyer not compliant");
+        require(_verified(order.bond, msg.sender),     "Marketplace: buyer not compliant");
         require(msg.sender != order.seller,            "Marketplace: self-trade");
 
         CorporateBond cb = CorporateBond(order.bond);
         // The bond transfer checks the escrow as sender. Recheck the seller
         // separately in case the registry or freeze status changed since listing.
         require(
-            compliance.isVerified(order.seller) && cb.identityRegistry().isVerified(order.seller),
+            _verified(order.bond, order.seller),
             "Marketplace: seller not compliant"
         );
         require(!cb.isFrozen(order.seller), "Marketplace: seller frozen");
@@ -252,6 +252,7 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
             "Marketplace: not authorized"
         );
 
+        require(_verified(order.bond, order.seller), "Marketplace: seller not compliant");
         order.active = false;
         IERC20(order.bond).safeTransfer(order.seller, order.bondAmount);
         _settleCoupons(orderId, order.seller);
@@ -279,8 +280,8 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
     {
         Order storage order = orders[orderId];
         require(order.active,                           "Marketplace: order not active");
-        require(!compliance.isVerified(order.seller),   "Marketplace: seller still compliant");
-        require(compliance.isVerified(newRecipient),    "Marketplace: recipient not compliant");
+        require(!_verified(order.bond, order.seller),   "Marketplace: seller still compliant");
+        require(_verified(order.bond, newRecipient),    "Marketplace: recipient not compliant");
 
         address bond      = order.bond;
         uint256 amount    = order.bondAmount;
@@ -298,7 +299,14 @@ contract BondaryMarketplace is AccessControl, ReentrancyGuard, Pausable {
     function claimOrderCoupons(uint256 orderId) external nonReentrant whenNotPaused {
         Order storage order = orders[orderId];
         require(order.active && order.seller == msg.sender, "Marketplace: not active seller");
+        require(_verified(order.bond, msg.sender), "Marketplace: seller not compliant");
         _settleCoupons(orderId, msg.sender);
+    }
+
+    function _verified(address bond, address wallet) private view returns (bool) {
+        CorporateBond cb = CorporateBond(bond);
+        return compliance.isVerified(wallet) && cb.identityRegistry().isVerified(wallet)
+            && cb.compliance().canTransfer(address(0), wallet, 0);
     }
 
     function _settleCoupons(uint256 orderId, address recipient) private {

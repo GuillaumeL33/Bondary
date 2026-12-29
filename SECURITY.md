@@ -200,3 +200,44 @@ Compare `forge inspect CorporateBond storageLayout` and
 `forge inspect BondConfiguration storageLayout` with the deployed layout
 before an upgrade. Only append fields above the gap and shrink it by the
 number of slots consumed.
+
+## Night 6 — wallet recovery and compliance policy
+
+- **B-018.** Call `ComplianceManager.recoverPortfolio(lost, destination, proof)`
+  while the source is still registered and clear of AML restrictions. The
+  caller needs the KYC operator role and the agent role on every affected
+  issue. The registry replaces the wallet and moves rights in one transaction.
+  A failed callback rolls back the replacement and all earlier transfers.
+  The retired address cannot register again in that registry. For a single
+  bound issue the legacy agent entry point also works if the bond has the
+  KYC operator role. Prefer the registry entry point to avoid granting that role.
+- **B-019.** Both cancellation and failed-issue refunds require an unfrozen,
+  eligible recipient. The deposit remains payable after compliance is restored
+  or the entitlement is migrated. Review blocked claims off-chain.
+- **B-020.** Delegated transfers recheck the spender on every use. Revocation
+  blocks spending but preserves the allowance. Reinstatement enables it again
+  unless the owner has cancelled it.
+- **B-021.** The marketplace checks its own registry, the bond's current
+  registry and its compliance module. For an ineligible seller, the marketplace
+  admin must separately recover each open order, including its coupons, to
+  the legally authorized eligible recipient. Record the authorization off-chain.
+  A portfolio migration does not rewrite orders held in escrow.
+- **B-022.** Explicit identities require a current management key for the
+  wallet. Recovery must keep the original identity contract and country for
+  explicit identities. A key check alone cannot establish issuer trust or
+  validate KYC claims. Test-only whitelist entries rely on operator approval.
+
+### Rollout requirements
+
+The registry and marketplace need fresh deployments. The factory has an
+immutable registry. Use a new factory for new issues and preserve the original
+factory reference for markets serving existing issues. Drain the old order
+book before retiring its marketplace. Reconcile all identities, restrictions,
+custodian approvals and roles before switching. Upgrade existing bond proxies
+through governance, pre-bind each proxy to the replacement manager, and switch
+both compliance and identity registry together. No proxy storage fields changed.
+
+Keep every issue using a shared registry bound to that manager. A split
+configuration or an incompatible callback can block recovery. Simulate the
+whole transaction before execution. Gas grows with the number of bound issues,
+including those with no position. Limit registry size to a tested gas budget.

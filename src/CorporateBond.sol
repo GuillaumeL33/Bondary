@@ -13,6 +13,10 @@ import {Initializable} from "@openzeppelin/contracts-upgradeable/proxy/utils/Ini
 import {BondaryFeeCollector} from "./BondaryFeeCollector.sol";
 import {IERC3643, ICompliance, IIdentity, IIdentityRegistry} from "./interfaces/IERC3643.sol";
 
+interface IRecoveryRegistry {
+    function recoverSingle(address lost, address destination, address identity) external;
+}
+
 interface ILegacyEscrow {
     function nextOrderId() external view returns (uint256);
     function paused() external view returns (bool);
@@ -290,6 +294,12 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         uint256, uint256, address, address, address
     ) external {
         _configure();
+    }
+
+    function _spendAllowance(address owner, address spender, uint256 value) internal override {
+        require(!_frozen[spender] && _identityRegistry.isVerified(spender)
+            && _tokenCompliance.canTransfer(spender, spender, 0));
+        super._spendAllowance(owner, spender, value);
     }
 
     function _update(address from, address to, uint256 value) internal override {
@@ -683,25 +693,31 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         nonReentrant
         returns (bool)
     {
+        require(address(_identityRegistry) == address(_tokenCompliance));
+        IRecoveryRegistry(address(_identityRegistry)).recoverSingle(lostWallet, newWallet, investorOnchainID);
+        require(_recover(lostWallet, newWallet, investorOnchainID));
+        return true;
+    }
+
+    // Only the shared registry can coordinate and the operator must also
+    // hold the agent role on every issue whose rights are being migrated.
+    function recoverShared(address operator, address lost, address destination, address identity)
+        external nonReentrant returns (bool)
+    {
+        require(msg.sender == address(_identityRegistry) && msg.sender == address(_tokenCompliance));
+        if (!_recover(lost, destination, identity)) return false;
+        _checkRole(AGENT_ROLE, operator);
+        return true;
+    }
+
+    function _recover(address lostWallet, address newWallet, address investorOnchainID) private returns (bool) {
         if (_protected(lostWallet) || _protected(newWallet)) revert ProtectedEscrow();
         bool allocation = !allocationClaimed[lostWallet] && subscriptions[lostWallet] != 0;
-        require(allocation || balanceOf(lostWallet) != 0 || redeemedInDefault[lostWallet] != 0
+        if (!(allocation || balanceOf(lostWallet) != 0 || redeemedInDefault[lostWallet] != 0
             || _pendingCoupons[lostWallet] != 0
             || (state != State.CLOSED && _couponRemainder[lostWallet] != 0)
-            || (_recordDate[lostWallet] > 1 && (redemptionRate == 0 || _couponCheckpoint[lostWallet] < totalCouponPerToken)),
-            "Bond: no tokens to recover");
-        require(newWallet != address(0) && newWallet != lostWallet, "Bond: invalid recovery wallet");
-
-        IIdentity recoveredIdentity = IIdentity(investorOnchainID);
-        bytes32 walletKey = keccak256(abi.encode(newWallet));
-        require(recoveredIdentity.keyHasPurpose(walletKey, 1), "Bond: recovery not possible");
-
-        uint16 country = _identityRegistry.investorCountry(lostWallet);
-        try _identityRegistry.registerIdentity(newWallet, recoveredIdentity, country) {}
-        catch {
-            require(_identityRegistry.isVerified(newWallet), "Bond: new wallet not compliant");
-            emit IdentityRecoveryFallback(newWallet, "registerIdentity");
-        }
+            || (_recordDate[lostWallet] > 1 && (redemptionRate == 0 || _couponCheckpoint[lostWallet] < totalCouponPerToken)))) return false;
+        require(!_identityRegistry.isVerified(lostWallet) && _identityRegistry.isVerified(newWallet));
 
         if (allocation) {
             // Claimed subscriptions are history, never a second mint entitlement.
@@ -717,9 +733,6 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         }
         _moveTokensOnRecovery(lostWallet, newWallet);
 
-        try _identityRegistry.deleteIdentity(lostWallet) {} catch {
-            emit IdentityRecoveryFallback(lostWallet, "deleteIdentity");
-        }
         emit RecoverySuccess(lostWallet, newWallet, investorOnchainID);
         return true;
     }
@@ -979,10 +992,16 @@ contract BondConfiguration is BondStorage {
         emit Subscribed(msg.sender, bondAmount, payment);
     }
 
+    function _checkRefund() private view {
+        require(!_frozen[msg.sender] && _identityRegistry.isVerified(msg.sender)
+            && _tokenCompliance.canTransfer(address(0), msg.sender, 0), "Bond: holder restricted");
+    }
+
     function cancelSubscription() external nonReentrant onlyState(CorporateBond.State.SUBSCRIPTION) {
         uint256 bonds   = subscriptions[msg.sender];
         uint256 payment = paymentDeposited[msg.sender];
         require(bonds > 0, "Bond: no subscription");
+        _checkRefund();
 
         subscriptions[msg.sender]    = 0;
         paymentDeposited[msg.sender] = 0;
@@ -996,6 +1015,7 @@ contract BondConfiguration is BondStorage {
     function claimRefund() external nonReentrant onlyState(CorporateBond.State.FAILED) {
         uint256 payment = paymentDeposited[msg.sender];
         require(payment > 0, "Bond: no payment");
+        _checkRefund();
         paymentDeposited[msg.sender] = 0;
         subscriptions[msg.sender]    = 0;
         _payExact(address(this), msg.sender, payment);

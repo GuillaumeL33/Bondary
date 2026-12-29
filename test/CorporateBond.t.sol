@@ -163,6 +163,111 @@ contract CorporateBondTest is Test {
     //  1. SUBSCRIPTION TESTS
     // ─────────────────────────────────────────────────────────────────────────
 
+    function test_PortfolioRecoveryIsAtomic() public {
+        CorporateBond other = _deployBond(CorporateBond.PaymentMode.COUPON);
+        _subscribe(bond, alice, 900);
+        _subscribe(other, alice, 900);
+        _activate(bond);
+        _activate(other);
+        _claim(alice);
+        MockIdentity proof = new MockIdentity();
+        proof.setKeyPurpose(bob, 1, true);
+        vm.startPrank(admin);
+        compliance.grantRole(compliance.KYC_OPERATOR_ROLE(), address(bond));
+        vm.expectRevert("Compliance: use portfolio recovery");
+        bond.recoveryAddress(alice, bob, address(proof));
+        other.revokeRole(other.AGENT_ROLE(), admin);
+        vm.expectRevert();
+        compliance.recoverPortfolio(alice, bob, proof);
+        assertTrue(compliance.isVerified(alice));
+        assertEq(bond.balanceOf(alice), 900);
+        other.grantRole(other.AGENT_ROLE(), admin);
+        compliance.recoverPortfolio(alice, bob, proof);
+        assertFalse(compliance.isVerified(alice));
+        assertEq(bond.balanceOf(bob), 900);
+        assertEq(other.subscriptions(bob), 900);
+        vm.expectRevert("Compliance: retired wallet");
+        compliance.whitelist(alice);
+        vm.stopPrank();
+        vm.prank(bob);
+        other.claimAllocation();
+        assertEq(other.balanceOf(bob), 900);
+    }
+
+    function test_RevokedSpenderCannotUseAllowance() public {
+        _subscribe(bond, alice, 900);
+        _activate(bond);
+        _claim(alice);
+        vm.prank(alice);
+        bond.approve(issuer, 10);
+        vm.prank(admin);
+        compliance.revoke(issuer);
+        vm.prank(issuer);
+        vm.expectRevert();
+        bond.transferFrom(alice, bob, 10);
+        assertEq(bond.allowance(alice, issuer), 10);
+    }
+
+    function test_RestrictedRefundRemainsPayable() public {
+        _subscribe(bond, alice, 100);
+        vm.prank(admin);
+        compliance.revoke(alice);
+        vm.prank(alice);
+        vm.expectRevert("Bond: holder restricted");
+        bond.cancelSubscription();
+        vm.warp(subscriptionEnd + 1);
+        vm.prank(admin);
+        bond.failBond();
+        vm.prank(alice);
+        vm.expectRevert("Bond: holder restricted");
+        bond.claimRefund();
+        assertEq(bond.paymentDeposited(alice), 100 * FACE_VALUE);
+        vm.prank(admin);
+        compliance.whitelist(alice);
+        vm.prank(alice);
+        bond.claimRefund();
+        assertEq(usdc.balanceOf(alice), 100 * FACE_VALUE);
+    }
+
+    function test_IdentityRequiresCurrentManagementKey() public {
+        MockIdentity proof = new MockIdentity();
+        proof.setKeyPurpose(alice, 1, true);
+        vm.startPrank(admin);
+        vm.expectRevert("Compliance: use whitelist");
+        compliance.registerIdentity(alice, IIdentity(alice), 250);
+        compliance.registerIdentity(alice, proof, 250);
+        vm.stopPrank();
+        assertTrue(compliance.isVerified(alice));
+        proof.setKeyPurpose(alice, 1, false);
+        assertFalse(compliance.isVerified(alice));
+        vm.prank(admin);
+        vm.expectRevert("Compliance: identity downgrade");
+        compliance.whitelist(alice);
+    }
+
+    function test_RecoveryRequiresRevocationAndOriginalIdentity() public {
+        _subscribe(bond, alice, 100);
+        MockIdentity original = new MockIdentity();
+        MockIdentity other = new MockIdentity();
+        original.setKeyPurpose(alice, 1, true);
+        original.setKeyPurpose(bob, 1, true);
+        other.setKeyPurpose(bob, 1, true);
+        vm.startPrank(admin);
+        compliance.registerIdentity(alice, original, 250);
+        vm.expectRevert();
+        bond.recoveryAddress(alice, bob, address(original));
+        compliance.grantRole(compliance.KYC_OPERATOR_ROLE(), address(bond));
+        vm.expectRevert("Compliance: different identity");
+        bond.recoveryAddress(alice, bob, address(other));
+        assertTrue(compliance.isVerified(alice));
+        assertEq(bond.subscriptions(alice), 100);
+        bond.recoveryAddress(alice, bob, address(original));
+        vm.stopPrank();
+        assertEq(compliance.investorCountry(bob), 250);
+        assertEq(compliance.recoveredTo(alice), bob);
+        assertEq(bond.subscriptions(bob), 100);
+    }
+
     function test_Subscribe_Success() public {
         _subscribe(bond, alice, 100);
         assertEq(bond.subscriptions(alice), 100);
