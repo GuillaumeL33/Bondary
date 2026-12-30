@@ -7,6 +7,7 @@ import {IERC20Errors} from "@openzeppelin/contracts/interfaces/draft-IERC6093.so
 import {Test} from "forge-std/Test.sol";
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 
+import {DefaultMigration} from "../src/DefaultMigration.sol";
 import {CorporateBond} from "../src/CorporateBond.sol";
 import {BondFactory} from "../src/BondFactory.sol";
 import {ComplianceManager} from "../src/ComplianceManager.sol";
@@ -403,6 +404,44 @@ contract AuditH1Test is Test {
         usdc.approve(address(b), 50_000 * FACE_VALUE);
         b.executeEmergencyRedemptionRate();
         vm.stopPrank();
+    }
+
+    function test_LegacyDefaultReconcilesBurnsBeforeFunding() public {
+        CorporateBond b = _defaulted();
+        // Clear only the post-upgrade supply slot to reproduce the old layout.
+        vm.record();
+        assertEq(b.defaultSupply(), 50_000);
+        (bytes32[] memory slots,) = vm.accesses(address(b));
+        vm.store(address(b), slots[slots.length - 1], 0);
+        assertEq(b.defaultSupply(), 0);
+        vm.prank(alice);
+        b.redeemBonds(20_000);
+        address[] memory holders = new address[](1);
+        holders[0] = alice;
+        uint256[] memory amounts = new uint256[](1);
+        amounts[0] = 20_000;
+        bytes32 digest = keccak256(abi.encode(block.chainid, address(b), b.redemptionRate(), uint256(50_000), holders, amounts));
+        CorporateBond next = new CorporateBond();
+        DefaultMigration bridge = new DefaultMigration(address(b), address(next), digest);
+        vm.startPrank(admin);
+        b.proposeUpgrade(address(bridge));
+        vm.warp(b.pendingUpgradeTimestamp());
+        amounts[0]++;
+        vm.expectRevert();
+        b.upgradeToAndCall(address(bridge), abi.encodeCall(bridge.migrate, (50_000, holders, amounts)));
+        amounts[0]--;
+        b.upgradeToAndCall(address(bridge), abi.encodeCall(bridge.migrate, (50_000, holders, amounts)));
+        assertEq(b.defaultSupply(), 50_000);
+        b.fundRecovery(400_000);
+        vm.stopPrank();
+        vm.startPrank(alice);
+        b.claimRecovery();
+        b.redeemBonds(30_000);
+        b.claimRecovery();
+        vm.expectRevert();
+        b.claimRecovery();
+        vm.stopPrank();
+        assertEq(usdc.balanceOf(alice), 50_000 * FACE_VALUE);
     }
 
     function testFuzz_RecoveryPartialBurnAndLateInstalments(uint16 raw) public {

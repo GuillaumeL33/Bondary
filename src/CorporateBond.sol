@@ -673,8 +673,9 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
     }
 
     /// Unblock proxies upgraded after an agent already burned the last unit.
-    function closeEmptyIssue() external onlyState(State.ACTIVE) {
-        require(couponEligibleSupply == 0);
+    function closeEmptyIssue() external {
+        require(state == State.ACTIVE || state == State.MATURED);
+        require(couponEligibleSupply == 0 && totalSupply() == 0);
         _changeState(State.CLOSED);
     }
 
@@ -887,6 +888,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
 /// original caller, before any changes to the proxy.
 contract BondConfiguration is BondStorage {
     event LegacyScan(address indexed market, uint256 cursor, uint256 total);
+    event LegacyCouponsReleased(address indexed market, address indexed recipient, uint256 amount);
     event LegacyReleased(address indexed market, address indexed recipient, uint256 amount);
 
     /// For an upgraded bond only. Pause the market after resolving its orders.
@@ -910,7 +912,16 @@ contract BondConfiguration is BondStorage {
         emit LegacyScan(market, cursor, total);
         if (cursor != total) return;
         uint256 amount = balanceOf(market);
-        if (amount == 0) revert ProtectedEscrow();
+        if (amount == 0) {
+            // Only already crystallized whole units. No transfer of principal,
+            // record-date balances, default claims or fractional rankings.
+            uint256 coupons = _pendingCoupons[market];
+            if (coupons == 0) revert ProtectedEscrow();
+            delete _pendingCoupons[market];
+            _pendingCoupons[recipient] += coupons;
+            emit LegacyCouponsReleased(market, recipient, coupons);
+            return;
+        }
         CorporateBond(address(this)).releaseLegacy(market, recipient);
         emit LegacyReleased(market, recipient, amount);
     }

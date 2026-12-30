@@ -686,6 +686,46 @@ contract MarketplaceTest is Test {
         assertEq(bond.balanceOf(market), 0);
     }
 
+    function test_EmptyMaturedLegacyIssueCanCloseOnce() public {
+        vm.startPrank(admin);
+        bond.burn(alice, 500);
+        bond.burn(bob, 300);
+        vm.stopPrank();
+        vm.record();
+        assertEq(uint256(bond.state()), uint256(CorporateBond.State.CLOSED));
+        (bytes32[] memory slots,) = vm.accesses(address(bond));
+        vm.store(address(bond), slots[slots.length - 1], bytes32(uint256(CorporateBond.State.MATURED)));
+        bond.closeEmptyIssue();
+        assertEq(uint256(bond.state()), uint256(CorporateBond.State.CLOSED));
+        vm.expectRevert();
+        bond.closeEmptyIssue();
+    }
+
+    function test_LegacyCouponsWithoutEscrowBalance() public {
+        address market = address(marketplace);
+        vm.prank(alice);
+        bond.approve(market, 5);
+        vm.prank(market);
+        bond.transferFrom(alice, market, 5);
+        _coupon();
+        vm.prank(market);
+        bond.transfer(alice, 5);
+        uint256 due = bond.pendingCoupons(market);
+        assertGt(due, 0);
+        uint256 beforeDue = bond.pendingCoupons(alice);
+        vm.startPrank(admin);
+        vm.expectRevert();
+        bond.recoverLegacyEscrow(market, alice);
+        marketplace.pause();
+        bond.recoverLegacyEscrow(market, alice);
+        vm.expectRevert();
+        bond.recoverLegacyEscrow(market, alice);
+        vm.stopPrank();
+        assertEq(bond.pendingCoupons(market), 0);
+        assertEq(bond.pendingCoupons(alice), beforeDue + due);
+        assertEq(bond.balanceOf(alice), 500);
+    }
+
     function test_LegacyRecoveryRequiresEmptyBookAndMovesCoupons() public {
         address market = address(marketplace);
         // Recreate an unattributed historical balance without a live order.
