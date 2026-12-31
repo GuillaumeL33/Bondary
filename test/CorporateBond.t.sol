@@ -1071,6 +1071,65 @@ contract CorporateBondTest is Test {
         bond.claimAllocation();
     }
 
+    function test_failedPremintCannotMoveAndCanBeCancelledLate() public {
+        _subscribe(bond, alice, 5);
+        vm.prank(admin);
+        bond.mint(alice, 10);
+        vm.warp(subscriptionEnd);
+        vm.prank(admin);
+        bond.failBond();
+        vm.startPrank(alice);
+        vm.expectRevert(bytes4(keccak256("FailedIssue()")));
+        bond.transfer(bob, 1);
+        vm.expectRevert();
+        bond.burn(alice, 10);
+        bond.claimRefund();
+        vm.stopPrank();
+        vm.warp(bond.getTerms().maturityDate + 1);
+        vm.startPrank(admin);
+        vm.expectRevert(bytes4(keccak256("FailedIssue()")));
+        bond.forcedTransfer(alice, bob, 1);
+        bond.burn(alice, 10);
+        vm.stopPrank();
+        assertEq(bond.totalSupply(), 0);
+        assertEq(bond.couponEligibleSupply(), 0);
+        assertEq(uint8(bond.state()), uint8(CorporateBond.State.FAILED));
+    }
+
+    function test_failedRecoveryCancelsPremintAndKeepsRefund() public {
+        _subscribe(bond, alice, 5);
+        vm.prank(admin);
+        bond.mint(alice, 10);
+        vm.warp(subscriptionEnd);
+        vm.prank(admin);
+        bond.failBond();
+        _recover(alice, bob);
+        assertEq(bond.totalSupply(), 0);
+        vm.prank(bob);
+        bond.claimRefund();
+        assertEq(usdc.balanceOf(bob), 5 * FACE_VALUE);
+    }
+
+    function test_recoverClosedFractionsBeforeRanking() public {
+        _subscribe(bond, alice, 601);
+        _subscribe(bond, bob, 300);
+        _activate(bond);
+        _claim(alice);
+        _claim(bob);
+        _coupon();
+        vm.startPrank(admin);
+        bond.burn(alice, 601);
+        bond.burn(bob, 300);
+        vm.stopPrank();
+        assertGt(bond.unallocatedCouponUnits(), 0);
+        uint256 due = bond.pendingCoupons(alice) + bond.pendingCoupons(bob) + bond.unallocatedCouponUnits();
+        _recover(alice, bob);
+        bond.settleCouponRounding(64);
+        assertEq(bond.pendingCoupons(alice), 0);
+        assertEq(bond.pendingCoupons(bob), due);
+        assertEq(bond.unallocatedCouponUnits(), 0);
+    }
+
     function test_recoveryMovesFailedRefundOnlyOnce() public {
         _subscribe(bond, alice, 5);
         vm.warp(subscriptionEnd);

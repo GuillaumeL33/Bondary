@@ -124,6 +124,7 @@ abstract contract BondStorage is
     mapping(address => uint256) internal _clearedOrders;
     uint256[29] private __gap;
 
+    error FailedIssue();
     error ProtectedEscrow();
 
     function _freezePartialTokens(address userAddress, uint256 amount) internal {
@@ -303,6 +304,8 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
     }
 
     function _update(address from, address to, uint256 value) internal override {
+        // Failed pre-issuance has no economic rights. Only cancellation is allowed.
+        if (state == State.FAILED && to != address(0)) revert FailedIssue();
         // The marketplace itself pulls a listing and releases it by order ID.
         if (_protected(to)) {
             if (msg.sender != to || from == address(0) || _forcedTransferInProgress) revert ProtectedEscrow();
@@ -667,7 +670,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
 
     function burn(address userAddress, uint256 amount) public override onlyRole(AGENT_ROLE) {
         require(redemptionRate == 0, "Bond: already repaid");
-        require(block.timestamp < terms.maturityDate, "Bond: already matured");
+        require(state == State.FAILED || block.timestamp < terms.maturityDate, "Bond: already matured");
         _agentBurnBondTokens(userAddress, amount);
         if (state == State.ACTIVE && couponEligibleSupply == 0) _changeState(State.CLOSED);
     }
@@ -716,7 +719,7 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         bool allocation = !allocationClaimed[lostWallet] && subscriptions[lostWallet] != 0;
         if (!(allocation || balanceOf(lostWallet) != 0 || redeemedInDefault[lostWallet] != 0
             || _pendingCoupons[lostWallet] != 0
-            || (state != State.CLOSED && _couponRemainder[lostWallet] != 0)
+            || _couponRemainder[lostWallet] != 0
             || (_recordDate[lostWallet] > 1 && (redemptionRate == 0 || _couponCheckpoint[lostWallet] < totalCouponPerToken)))) return false;
         require(!_identityRegistry.isVerified(lostWallet) && _identityRegistry.isVerified(newWallet));
 
@@ -745,12 +748,16 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         uint256 frozenAmount = _frozenTokens[lostWallet];
         bool wasFrozen = _frozen[lostWallet];
 
+        if (state == State.FAILED && recoveredBalance != 0) {
+            _agentBurnBondTokens(lostWallet, recoveredBalance);
+            return;
+        }
         if (recoveredBalance > 0) {
             _forceTransferTokens(lostWallet, newWallet, recoveredBalance);
         } else {
             // A redeemed default claim can outlive its tokens. Never mutate
             // the fraction ranking while the settlement heap is being built.
-            require(state != State.CLOSED || unallocatedCouponUnits == 0, "Bond: settle coupons first");
+            require(state != State.CLOSED || _cursor == 0 || unallocatedCouponUnits == 0, "Bond: settle coupons first");
             _accrueCoupon(lostWallet);
             _accrueCoupon(newWallet);
         }
@@ -768,7 +775,10 @@ contract CorporateBond is BondStorage, UUPSUpgradeable, IERC3643 {
         delete recoveryPaid[lostWallet];
         _pendingCoupons[newWallet] += _pendingCoupons[lostWallet];
         delete _pendingCoupons[lostWallet];
-        if (state != State.CLOSED) _creditCoupon(newWallet, _couponRemainder[lostWallet]);
+        // Merge unsettled fractions even after the last burn. Once final awards
+        // are paid out, fractions are historical and must never be credited again.
+        if (state != State.CLOSED || unallocatedCouponUnits != 0)
+            _creditCoupon(newWallet, _couponRemainder[lostWallet]);
         delete _couponRemainder[lostWallet];
 
         if (frozenAmount > 0) {
